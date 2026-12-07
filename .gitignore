@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+*.db
+*.db-wal
+*.db-shm
+*.vec.npy
+*.ids.json
+.env
+.pytest_tmp/
+pytest-of-*/

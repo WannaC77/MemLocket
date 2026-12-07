@@ -1,0 +1,78 @@
+{
+  "synthetic_format_smoke_only": true,
+  "dataset": "longmemeval",
+  "samples": [
+    {
+      "question_id": "longmem-synthetic-001",
+      "question_type": "single-session-user",
+      "question": "What is the passcode for the Alder archive?",
+      "answer": "Orchid-42",
+      "haystack_sessions": [
+        [
+          {
+            "role": "user",
+            "content": "Please keep the Alder archive passcode Orchid-42 in the project handover note."
+          },
+          {
+            "role": "assistant",
+            "content": "I recorded Orchid-42 for the Alder archive."
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "The archive is reviewed every second Friday and the backup lives in cold storage."
+          }
+        ]
+      ]
+    },
+    {
+      "question_id": "longmem-synthetic-002",
+      "question_type": "multi-session-assistant",
+      "question": "When is the Harbor dental cleaning appointment?",
+      "answer": "November 6 at 09:15",
+      "haystack_sessions": [
+        [
+          {
+            "role": "user",
+            "content": "I booked the dental clinic appointment for November 6 at 09:15."
+          },
+          {
+            "role": "assistant",
+            "content": "The cleaning and X-ray are both scheduled for that slot."
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "I need to arrive fifteen minutes early and bring the insurance card."
+          }
+        ]
+      ]
+    },
+    {
+      "question_id": "longmem-synthetic-003",
+      "question_type": "temporal-reasoning",
+      "question": "Which model of noise-cancelling headphones did Wen choose for the flight?",
+      "answer": "Sony WH-1000XM5",
+      "haystack_sessions": [
+        [
+          {
+            "role": "user",
+            "content": "After comparing three options, Wen chose the Sony WH-1000XM5 for the overnight flight."
+          },
+          {
+            "role": "assistant",
+            "content": "The Sony model has the longest battery life in the comparison."
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "The return flight lands at six in the morning and the headphones are packed in the blue case."
+          }
+        ]
+      ]
+    }
+  ]
+}

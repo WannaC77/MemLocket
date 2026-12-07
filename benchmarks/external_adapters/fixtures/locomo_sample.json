@@ -1,0 +1,132 @@
+{
+  "synthetic_format_smoke_only": true,
+  "dataset": "locomo",
+  "samples": [
+    {
+      "sample_id": "locomo-synthetic-001",
+      "conversation": {
+        "session_1": [
+          {
+            "speaker": "Maya",
+            "text": "Maya moved to Lisbon in March and rented a small apartment near the yellow tram line."
+          },
+          {
+            "speaker": "Noah",
+            "text": "Noah helped carry two boxes of cookbooks and a blue ceramic lamp."
+          },
+          {
+            "speaker": "Maya",
+            "text": "The apartment number is 4B and the landlord's name is Senhora Almeida."
+          }
+        ],
+        "session_2": [
+          {
+            "speaker": "Maya",
+            "text": "Maya now works at a riverfront design studio three days each week."
+          },
+          {
+            "speaker": "Noah",
+            "text": "Noah plans to visit Lisbon in September and wants to see the tram museum."
+          }
+        ],
+        "session_3": [
+          {
+            "speaker": "Maya",
+            "text": "For groceries, Maya prefers the Saturday market in Alfama and avoids the large chain store."
+          }
+        ]
+      },
+      "qa": [
+        {
+          "question": "Where did Maya move in March?",
+          "answer": "Lisbon",
+          "category": "single-hop"
+        }
+      ]
+    },
+    {
+      "sample_id": "locomo-synthetic-002",
+      "conversation": {
+        "session_1": [
+          {
+            "speaker": "Kai",
+            "text": "Kai bought a Ridgeback R3 touring bicycle with a dark green frame."
+          },
+          {
+            "speaker": "Lina",
+            "text": "Lina borrowed the bicycle pump and returned it with a new pressure gauge."
+          },
+          {
+            "speaker": "Kai",
+            "text": "The bicycle serial number is RR3-8842 and the service shop is on Willow Street."
+          }
+        ],
+        "session_2": [
+          {
+            "speaker": "Kai",
+            "text": "Kai uses the bicycle for a forty-minute commute along the canal."
+          },
+          {
+            "speaker": "Lina",
+            "text": "Lina prefers the train when it rains because the canal path floods near the bridge."
+          }
+        ],
+        "session_3": [
+          {
+            "speaker": "Kai",
+            "text": "The next brake adjustment is booked for the second Saturday of October."
+          }
+        ]
+      },
+      "qa": [
+        {
+          "question": "Which bicycle model did Kai buy?",
+          "answer": "Ridgeback R3",
+          "category": "single-hop"
+        }
+      ]
+    },
+    {
+      "sample_id": "locomo-synthetic-003",
+      "conversation": {
+        "session_1": [
+          {
+            "speaker": "Rina",
+            "text": "Rina's materials lab uses cryo-EM to image protein complexes at atomic resolution."
+          },
+          {
+            "speaker": "Dev",
+            "text": "Dev maintains the liquid-nitrogen schedule and checks the microscope every Monday."
+          },
+          {
+            "speaker": "Rina",
+            "text": "The lab's new sample holder is stored in cabinet C7 beside the humidity sensor."
+          }
+        ],
+        "session_2": [
+          {
+            "speaker": "Rina",
+            "text": "Rina submitted a grant renewal for a three-year membrane-protein project."
+          },
+          {
+            "speaker": "Dev",
+            "text": "Dev will present the preliminary reconstruction at the Thursday group meeting."
+          }
+        ],
+        "session_3": [
+          {
+            "speaker": "Rina",
+            "text": "The lab's safety review is scheduled after the autumn conference."
+          }
+        ]
+      },
+      "qa": [
+        {
+          "question": "What technique does Rina's lab use to image protein complexes?",
+          "answer": "cryo-EM",
+          "category": "single-hop"
+        }
+      ]
+    }
+  ]
+}

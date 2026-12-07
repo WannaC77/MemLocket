@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "memlocket": {
+      "command": "memlocket",
+      "args": [
+        "serve-mcp",
+        "--vault",
+        "work"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}
