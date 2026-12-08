@@ -27,20 +27,21 @@ SESSION_DB_PRUNE_EVERY = 64
 ADAPTIVE_MIN_SCORE = 0.80
 ADAPTIVE_MIN_ABS_WEIGHT = 0.65
 ADAPTIVE_MIN_DOMAIN_DF = 2
+ADAPTIVE_PRIOR_RATE = 0.05
 
 _INCOGNITO_MARKERS = ("开启无痕", "无痕模式", "别记这件事", "不要记录", "incognito")
 DEFAULT_WORK_KEYWORDS = (
     "代码", "报错", "架构", "论文", "实验", "接口", "部署", "单测", "算法", "模型",
     "项目", "会议", "开发", "测试", "数据", "研究", "文档", "设计", "需求", "发布",
-    "客户", "预算", "服务器", "数据库", "版本", "修复", "排查", "重构",
+    "客户", "服务器", "数据库", "版本", "修复", "排查", "重构",
     "sql", "sqlite", "python", "github", "api", "bug", "pytest", "mcp", "cli",
     "docker", "kubernetes", "postgres", "postgresql", "rust", "release", "patch",
     "review", "deploy", "server",
 )
 DEFAULT_LIFE_KEYWORDS = (
     "吃什么", "咖啡", "拉面", "外卖", "饮食", "忌口", "过敏", "生病", "作息", "睡眠",
-    "音乐", "电影", "朋友", "家里", "旅行", "旅游", "穿搭", "买衣服", "健身", "运动",
-    "周末", "心情", "情绪", "购物", "聚餐", "口味",
+    "音乐", "电影", "朋友", "家里", "旅行", "旅游", "出行", "穿搭", "买衣服", "健身", "运动",
+    "周末", "心情", "情绪", "焦虑", "失眠", "难过", "开心", "购物", "聚餐", "口味",
     "coffee", "ramen", "dinner", "lunch", "breakfast", "movie", "music", "travel",
     "workout", "gym", "family", "friend", "sleep", "shopping", "recipe",
 )
@@ -159,7 +160,7 @@ class VaultRouter:
             tokens = {
                 token
                 for token in str(fts_tokens or "").split()
-                if len(token) >= 2 and token not in QUERY_STOPWORDS
+                if len(token) >= 2 and token not in QUERY_STOPWORDS and not token.isdigit()
             }
             if domain == "work":
                 docs_work += 1
@@ -168,15 +169,19 @@ class VaultRouter:
                 docs_life += 1
                 df_life.update(tokens)
 
+        denom_work = max(1, docs_work)
+        denom_life = max(1, docs_life)
+        prior_work = ADAPTIVE_PRIOR_RATE * denom_work
+        prior_life = ADAPTIVE_PRIOR_RATE * denom_life
         weights: dict[str, float] = {}
         for token in set(df_work) | set(df_life):
             dfw = int(df_work.get(token, 0))
             dfl = int(df_life.get(token, 0))
             if max(dfw, dfl) < ADAPTIVE_MIN_DOMAIN_DF:
                 continue
-            weight = math.log((dfw + 0.5) / (docs_work + 1.0)) - math.log(
-                (dfl + 0.5) / (docs_life + 1.0)
-            )
+            p_work = (dfw + prior_work) / (denom_work + prior_work)
+            p_life = (dfl + prior_life) / (denom_life + prior_life)
+            weight = math.log(p_work) - math.log(p_life)
             if abs(weight) >= ADAPTIVE_MIN_ABS_WEIGHT:
                 weights[token] = weight
         self._corpus_cache = (version, weights)

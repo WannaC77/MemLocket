@@ -422,13 +422,21 @@ class MemoryDB:
         self.ensure_vault(vault_id)
         norm_name = canonical_name.strip()
         row = self._conn.execute(
-            "SELECT * FROM entities WHERE vault_id = ? AND canonical_name = ?",
+            "SELECT * FROM entities WHERE vault_id = ? AND LOWER(canonical_name) = LOWER(?) ORDER BY rowid ASC LIMIT 1",
             (vault_id, norm_name),
         ).fetchone()
-        alias_set = {a.strip() for a in (aliases or []) if a and a.strip()}
+        alias_list = [a.strip() for a in (aliases or []) if a and a.strip()]
         if row is not None:
-            existing_aliases = set(json.loads(row["aliases_json"]))
-            merged = sorted(existing_aliases | alias_set)
+            existing_aliases = [str(a).strip() for a in json.loads(row["aliases_json"]) if str(a).strip()]
+            seen_cf: set[str] = {str(row["canonical_name"]).strip().casefold()}
+            merged: list[str] = []
+            for a in [*existing_aliases, *alias_list]:
+                cf = a.casefold()
+                if cf not in seen_cf:
+                    seen_cf.add(cf)
+                    merged.append(a)
+            merged.sort(key=lambda s: (s.casefold(), s))
+            kept_name = str(row["canonical_name"])
             with self.transaction() as conn:
                 conn.execute(
                     "UPDATE entities SET aliases_json = ?, entity_type = ? WHERE entity_id = ?",
@@ -437,15 +445,23 @@ class MemoryDB:
             return EntityRecord(
                 entity_id=row["entity_id"],
                 vault_id=vault_id,
-                canonical_name=norm_name,
+                canonical_name=kept_name,
                 aliases=merged,
                 entity_type=entity_type or row["entity_type"],
             )
 
+        seen_cf_new: set[str] = {norm_name.casefold()}
+        deduped_aliases: list[str] = []
+        for a in alias_list:
+            cf = a.casefold()
+            if cf not in seen_cf_new:
+                seen_cf_new.add(cf)
+                deduped_aliases.append(a)
+        deduped_aliases.sort(key=lambda s: (s.casefold(), s))
         rec = EntityRecord(
             vault_id=vault_id,
             canonical_name=norm_name,
-            aliases=sorted(alias_set),
+            aliases=deduped_aliases,
             entity_type=entity_type,
         )
         with self.transaction() as conn:
@@ -460,6 +476,52 @@ class MemoryDB:
                 ),
             )
         return rec
+
+    def deduplicate_entities(self) -> int:
+        """Merge case-insensitive duplicate entities within the same vault."""
+        rows = self._conn.execute(
+            "SELECT rowid, entity_id, vault_id, canonical_name, aliases_json, entity_type FROM entities ORDER BY rowid ASC"
+        ).fetchall()
+        groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        for r in rows:
+            key = (str(r["vault_id"]), str(r["canonical_name"]).strip().casefold())
+            groups.setdefault(key, []).append(r)
+
+        merged_count = 0
+        with self.transaction() as conn:
+            for group in groups.values():
+                if len(group) <= 1:
+                    continue
+                survivor = group[0]
+                survivor_id = str(survivor["entity_id"])
+                seen_cf: set[str] = {str(survivor["canonical_name"]).strip().casefold()}
+                merged_aliases: list[str] = []
+                for item in group:
+                    for raw_a in json.loads(item["aliases_json"] or "[]"):
+                        a = str(raw_a).strip()
+                        if a and a.casefold() not in seen_cf:
+                            seen_cf.add(a.casefold())
+                            merged_aliases.append(a)
+                merged_aliases.sort(key=lambda s: (s.casefold(), s))
+                conn.execute(
+                    "UPDATE entities SET aliases_json = ? WHERE entity_id = ?",
+                    (json.dumps(merged_aliases, ensure_ascii=False), survivor_id),
+                )
+                for dup in group[1:]:
+                    dup_id = str(dup["entity_id"])
+                    linked = conn.execute(
+                        "SELECT memory_id FROM memory_entities WHERE entity_id = ?",
+                        (dup_id,),
+                    ).fetchall()
+                    for lr in linked:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO memory_entities(memory_id, entity_id) VALUES (?, ?)",
+                            (str(lr["memory_id"]), survivor_id),
+                        )
+                    conn.execute("DELETE FROM memory_entities WHERE entity_id = ?", (dup_id,))
+                    conn.execute("DELETE FROM entities WHERE entity_id = ?", (dup_id,))
+                    merged_count += 1
+        return merged_count
 
     def find_matching_entity_ids(self, query: str, vault_ids: list[str]) -> list[str]:
         """Match canonical names or aliases appearing as complete terms in query.
@@ -528,16 +590,70 @@ class MemoryDB:
             entities=entities or [],
         )
 
+    def _build_fts_payload_on(
+        self,
+        conn: sqlite3.Connection,
+        content: str,
+        context_scope: str,
+        *,
+        entity_ids: list[str] | None = None,
+        memory_id: str | None = None,
+    ) -> str:
+        """Build FTS5 tokens from content, context_scope, and attached entity names/aliases."""
+        parts: list[str] = []
+        if content:
+            parts.append(content)
+        if context_scope:
+            parts.append(context_scope)
+
+        eids: list[str] = list(dict.fromkeys(entity_ids or []))
+        if memory_id:
+            linked = conn.execute(
+                "SELECT entity_id FROM memory_entities WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchall()
+            for row in linked:
+                eid = str(row["entity_id"])
+                if eid not in eids:
+                    eids.append(eid)
+
+        if eids:
+            placeholders = ",".join("?" for _ in eids)
+            ent_rows = conn.execute(
+                f"SELECT canonical_name, aliases_json FROM entities WHERE entity_id IN ({placeholders})",
+                eids,
+            ).fetchall()
+            seen_terms: set[str] = set()
+            for er in ent_rows:
+                cname = str(er["canonical_name"] or "").strip()
+                if cname and cname not in seen_terms:
+                    seen_terms.add(cname)
+                    parts.append(cname)
+                try:
+                    aliases = json.loads(er["aliases_json"] or "[]")
+                except json.JSONDecodeError:
+                    aliases = []
+                for alias in aliases:
+                    text = str(alias or "").strip()
+                    if text and text not in seen_terms:
+                        seen_terms.add(text)
+                        parts.append(text)
+
+        return self.tokenizer.to_fts_string(" ".join(parts).strip())
+
     def insert_memory(
         self,
         item: MemoryItem,
         entity_ids: list[str] | None = None,
     ) -> MemoryItem:
         self.ensure_vault(item.vault_id)
-        fts_payload = self.tokenizer.to_fts_string(
-            f"{item.content} {item.context_scope}".strip()
-        )
         with self.transaction() as conn:
+            fts_payload = self._build_fts_payload_on(
+                conn,
+                item.content,
+                item.context_scope,
+                entity_ids=entity_ids,
+            )
             conn.execute(
                 """
                 INSERT INTO memories(
@@ -706,11 +822,14 @@ class MemoryDB:
     def supersede_memory(self, old_id: str, new_item: MemoryItem, entity_ids: list[str] | None = None) -> MemoryItem:
         """Bi-temporally replace old_id with new_item in a single atomic transaction."""
         now = utc_now_iso()
-        fts_payload = self.tokenizer.to_fts_string(
-            f"{new_item.content} {new_item.context_scope}".strip()
-        )
         self.ensure_vault(new_item.vault_id)
         with self.transaction() as conn:
+            fts_payload = self._build_fts_payload_on(
+                conn,
+                new_item.content,
+                new_item.context_scope,
+                entity_ids=entity_ids,
+            )
             conn.execute(
                 """
                 INSERT INTO memories(
@@ -1559,12 +1678,15 @@ class MemoryDB:
         return deleted
 
     def rebuild_fts(self) -> int:
-        """Re-tokenize all memories and rebuild the FTS5 index."""
+        """Re-tokenize all memories (including attached entity names/aliases) and rebuild FTS5."""
         rows = self._conn.execute("SELECT memory_id, content, context_scope FROM memories").fetchall()
         with self.transaction() as conn:
             for row in rows:
-                tokens = self.tokenizer.to_fts_string(
-                    f"{row['content']} {row['context_scope']}".strip()
+                tokens = self._build_fts_payload_on(
+                    conn,
+                    str(row["content"] or ""),
+                    str(row["context_scope"] or ""),
+                    memory_id=str(row["memory_id"]),
                 )
                 conn.execute(
                     "UPDATE memories SET fts_tokens = ? WHERE memory_id = ?",
@@ -1719,6 +1841,17 @@ class MemoryDB:
                     "INSERT OR IGNORE INTO memory_entities(memory_id, entity_id) VALUES (?, ?)",
                     (memory_id, entity_id),
                 )
+            if content is not None or context_scope is not None or entity_ids:
+                refreshed_fts = self._build_fts_payload_on(
+                    conn,
+                    new_content,
+                    new_scope,
+                    memory_id=memory_id,
+                )
+                conn.execute(
+                    "UPDATE memories SET fts_tokens = ? WHERE memory_id = ?",
+                    (refreshed_fts, memory_id),
+                )
             row = conn.execute(
                 "SELECT * FROM memories WHERE memory_id = ?", (memory_id,)
             ).fetchone()
@@ -1736,7 +1869,7 @@ class MemoryDB:
             return self._row_to_item(row, [r["canonical_name"] for r in ent_rows])
 
     def attach_entities(self, memory_id: str, entity_ids: list[str]) -> int:
-        """Append entity associations without replacing existing associations."""
+        """Append entity associations and keep FTS5 entity/alias tokens synchronized."""
         if not entity_ids:
             return 0
         changed = 0
@@ -1747,6 +1880,23 @@ class MemoryDB:
                     (memory_id, entity_id),
                 )
                 changed += max(0, cur.rowcount)
+            if changed > 0:
+                row = conn.execute(
+                    "SELECT content, context_scope FROM memories WHERE memory_id = ?",
+                    (memory_id,),
+                ).fetchone()
+                if row is not None:
+                    refreshed_fts = self._build_fts_payload_on(
+                        conn,
+                        str(row["content"] or ""),
+                        str(row["context_scope"] or ""),
+                        memory_id=memory_id,
+                    )
+                    conn.execute(
+                        "UPDATE memories SET fts_tokens = ? WHERE memory_id = ?",
+                        (refreshed_fts, memory_id),
+                    )
+                    self._corpus_version += 1
         return changed
 
     def delete_staging_by_session(self, vault_id: str, source_session: str) -> int:

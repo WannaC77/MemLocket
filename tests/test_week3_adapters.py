@@ -258,7 +258,7 @@ def test_mcp_server_stdio_full_protocol(tmp_path: Path):
         assert parse_errors and parse_errors[-1]["error"]["code"] == -32700
 
         assert by_id[1]["result"]["protocolVersion"] == "2024-11-05"
-        assert by_id[1]["result"]["serverInfo"] == {"name": "memlocket", "version": "0.2.0"}
+        assert by_id[1]["result"]["serverInfo"] == {"name": "memlocket", "version": "0.2.1"}
         tool_names = [tool["name"] for tool in by_id[2]["result"]["tools"]]
         assert len(tool_names) == 8
         assert tool_names == [

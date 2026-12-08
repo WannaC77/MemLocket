@@ -522,6 +522,16 @@ class MemLocket:
             merge_strategy=merge_strategy,
         )
 
+    def import_jsonl(
+        self,
+        jsonl_str: str,
+        merge_strategy: Literal["skip_existing", "overwrite"] = "skip_existing",
+    ) -> dict[str, int]:
+        return self.governance.import_jsonl(
+            jsonl_str=jsonl_str,
+            merge_strategy=merge_strategy,
+        )
+
     def cleanup_expired_staging(self, older_than_minutes: int = 30) -> int:
         return self.governance.cleanup_expired_staging(
             older_than_minutes=older_than_minutes

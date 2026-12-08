@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 from memlocket.core.db import SCHEMA_VERSION
@@ -15,6 +15,7 @@ from memlocket.core.models import (
     MemoryType,
     PrivacyLevel,
     compute_effective_mention_ema,
+    utc_now_iso,
 )
 
 if TYPE_CHECKING:
@@ -533,6 +534,212 @@ class GovernanceService:
             if key not in existing_links:
                 stats["links"] += 1
             existing_links.add(key)
+        return stats
+
+    def import_jsonl(
+        self,
+        jsonl_str: str,
+        merge_strategy: Literal["skip_existing", "overwrite"] = "skip_existing",
+    ) -> dict[str, int]:
+        """Import portable line-delimited rule records (JSONL) into SQLite.
+
+        Each non-empty line must be a JSON object with at least ``content``.
+        Optional fields: ``id``, ``vault_id``, ``memory_type``, ``privacy_level``,
+        ``context_scope``, ``is_pinned``, ``confidence``, ``ttl_hours``,
+        ``entities`` (list[str]), ``aliases`` (list[str] | dict[str, list[str]]),
+        and ``replaces`` (previous rule ``id`` in the same batch or DB).
+        """
+        if merge_strategy not in {"skip_existing", "overwrite"}:
+            raise ValueError(f"Unsupported merge_strategy: {merge_strategy}")
+
+        records: list[dict[str, Any]] = []
+        for lineno, raw_line in enumerate(jsonl_str.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSONL at line {lineno}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise ValueError(f"JSONL line {lineno} must be a JSON object")
+            content = str(obj.get("content") or "").strip()
+            if not content:
+                raise ValueError(f"JSONL line {lineno} requires non-empty content")
+            records.append(obj)
+
+        stats = {
+            "vaults": 0,
+            "entities": 0,
+            "memories": 0,
+            "links": 0,
+            "skipped": 0,
+        }
+        if not records:
+            return stats
+
+        with self.db.transaction():
+            existing_vaults = {row["vault_id"] for row in self.db.list_vaults()}
+            existing_entities_by_key = {
+                (e.vault_id, e.canonical_name.casefold()): e
+                for e in self.db.list_all_entities()
+            }
+            existing_memories = self.db.list_all_memories()
+            existing_by_rule_id: dict[str, MemoryItem] = {}
+            existing_by_vault_content: dict[tuple[str, str], MemoryItem] = {}
+            for mem in existing_memories:
+                if mem.write_reason.startswith("import:jsonl:"):
+                    rule_key = mem.write_reason[len("import:jsonl:") :].strip()
+                    if rule_key:
+                        existing_by_rule_id[rule_key] = mem
+                if mem.status == MemoryStatus.ACTIVE and mem.valid_to is None:
+                    existing_by_vault_content[(mem.vault_id, mem.content.strip())] = mem
+
+            batch_rule_to_memory: dict[str, MemoryItem] = {}
+            for rec in records:
+                vault_id = str(rec.get("vault_id") or "work").strip().strip("/") or "work"
+                self.db.ensure_vault(vault_id)
+                if vault_id not in existing_vaults:
+                    stats["vaults"] += 1
+                    existing_vaults.add(vault_id)
+
+                content = str(rec["content"]).strip()
+                rule_id = str(rec.get("id") or "").strip()
+                memory_type = MemoryType(str(rec.get("memory_type") or "semantic"))
+                privacy_level = PrivacyLevel(str(rec.get("privacy_level") or "normal"))
+                context_scope = str(rec.get("context_scope") or "").strip()
+                is_pinned = bool(rec.get("is_pinned", False))
+                confidence = max(0.0, min(1.0, float(rec.get("confidence", 0.85))))
+                ttl_hours_raw = rec.get("ttl_hours")
+                ttl_expires_at: str | None = None
+                if ttl_hours_raw is not None:
+                    ttl_val = float(ttl_hours_raw)
+                    if ttl_val < 0:
+                        raise ValueError("ttl_hours must be >= 0")
+                    ttl_expires_at = (
+                        datetime.now(timezone.utc) + timedelta(hours=ttl_val)
+                    ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+                existing_match: MemoryItem | None = None
+                if rule_id and rule_id in existing_by_rule_id:
+                    existing_match = existing_by_rule_id[rule_id]
+                elif (vault_id, content) in existing_by_vault_content:
+                    existing_match = existing_by_vault_content[(vault_id, content)]
+
+                if existing_match is not None and merge_strategy == "skip_existing":
+                    stats["skipped"] += 1
+                    if rule_id:
+                        batch_rule_to_memory[rule_id] = existing_match
+                    continue
+
+                raw_entities = rec.get("entities") or []
+                raw_aliases = rec.get("aliases") or []
+                entity_ids: list[str] = []
+                if isinstance(raw_entities, list):
+                    for idx, name_raw in enumerate(raw_entities):
+                        cname = str(name_raw or "").strip()
+                        if not cname:
+                            continue
+                        if isinstance(raw_aliases, dict):
+                            alias_list = [
+                                str(a).strip()
+                                for a in (raw_aliases.get(cname) or [])
+                                if str(a).strip()
+                            ]
+                        elif isinstance(raw_aliases, list) and idx == 0:
+                            alias_list = [str(a).strip() for a in raw_aliases if str(a).strip()]
+                        else:
+                            alias_list = []
+                        key = (vault_id, cname.casefold())
+                        is_new_entity = key not in existing_entities_by_key
+                        ent = self.db.upsert_entity(
+                            vault_id=vault_id,
+                            canonical_name=cname,
+                            aliases=alias_list,
+                            entity_type=str(rec.get("entity_type") or "other"),
+                        )
+                        existing_entities_by_key[key] = ent
+                        if is_new_entity:
+                            stats["entities"] += 1
+                        if ent.entity_id not in entity_ids:
+                            entity_ids.append(ent.entity_id)
+
+                now = utc_now_iso()
+                write_reason = f"import:jsonl:{rule_id}" if rule_id else "import:jsonl"
+                replaces_id = str(rec.get("replaces") or "").strip()
+                target_old: MemoryItem | None = None
+                if replaces_id:
+                    target_old = batch_rule_to_memory.get(replaces_id) or existing_by_rule_id.get(replaces_id)
+
+                if existing_match is not None and merge_strategy == "overwrite":
+                    updated_item = existing_match.model_copy(
+                        update={
+                            "vault_id": vault_id,
+                            "memory_type": memory_type,
+                            "privacy_level": privacy_level,
+                            "content": content,
+                            "context_scope": context_scope,
+                            "is_pinned": is_pinned,
+                            "confidence": confidence,
+                            "ttl_expires_at": ttl_expires_at,
+                            "write_reason": write_reason,
+                            "updated_at": now,
+                            "last_validated_at": now,
+                        }
+                    )
+                    self.db.overwrite_memory_import(updated_item)
+                    if entity_ids:
+                        self.db.attach_entities(updated_item.memory_id, entity_ids)
+                    stored = self.db.get_memory(updated_item.memory_id) or updated_item
+                elif (
+                    target_old is not None
+                    and target_old.status == MemoryStatus.ACTIVE
+                    and target_old.valid_to is None
+                ):
+                    new_item = MemoryItem(
+                        vault_id=vault_id,
+                        memory_type=memory_type,
+                        privacy_level=privacy_level,
+                        status=MemoryStatus.ACTIVE,
+                        content=content,
+                        context_scope=context_scope,
+                        is_pinned=is_pinned,
+                        confidence=confidence,
+                        ttl_expires_at=ttl_expires_at,
+                        write_reason=write_reason,
+                        valid_from=now,
+                        last_validated_at=now,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    stored = self.db.supersede_memory(
+                        target_old.memory_id, new_item, entity_ids=entity_ids
+                    )
+                else:
+                    new_item = MemoryItem(
+                        vault_id=vault_id,
+                        memory_type=memory_type,
+                        privacy_level=privacy_level,
+                        status=MemoryStatus.ACTIVE,
+                        content=content,
+                        context_scope=context_scope,
+                        is_pinned=is_pinned,
+                        confidence=confidence,
+                        ttl_expires_at=ttl_expires_at,
+                        write_reason=write_reason,
+                        valid_from=now,
+                        last_validated_at=now,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    stored = self.db.insert_memory(new_item, entity_ids=entity_ids)
+
+                stats["memories"] += 1
+                if rule_id:
+                    batch_rule_to_memory[rule_id] = stored
+                    existing_by_rule_id[rule_id] = stored
+                existing_by_vault_content[(vault_id, content)] = stored
+
         return stats
 
 

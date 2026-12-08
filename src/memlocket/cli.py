@@ -341,10 +341,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_db_option(export)
 
-    import_cmd = sub.add_parser("import", help="Import a MemLocket JSON export")
+    import_cmd = sub.add_parser("import", help="Import a MemLocket JSON snapshot or JSONL rule dataset")
     import_cmd.add_argument("input_file", nargs="?")
     import_cmd.add_argument("--file", "--input", dest="file_opt")
     import_cmd.add_argument("--json", dest="json_text")
+    import_cmd.add_argument("--format", dest="import_format", choices=["auto", "json", "jsonl"], default="auto")
     import_cmd.add_argument("--merge-strategy", choices=["skip_existing", "overwrite"], default="skip_existing")
     _add_db_option(import_cmd)
 
@@ -625,18 +626,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "import":
+            source: str | None = None
             if args.json_text is not None:
                 text = args.json_text
             else:
                 source = args.file_opt if args.file_opt is not None else args.input_file
                 if source:
-                    text = Path(source).expanduser().read_text(encoding="utf-8")
+                    text = Path(source).expanduser().read_text(encoding="utf-8-sig")
                 else:
                     text = _read_stdin_bytes().decode("utf-8-sig")
             if not text.strip():
                 raise ValueError("import content is required")
+            fmt = getattr(args, "import_format", "auto")
+            if fmt == "auto":
+                if source and str(source).lower().endswith(".jsonl"):
+                    fmt = "jsonl"
+                else:
+                    try:
+                        parsed = json.loads(text)
+                        fmt = "json" if isinstance(parsed, dict) and (
+                            "memories" in parsed or "schema_version" in parsed
+                        ) else "jsonl"
+                    except json.JSONDecodeError:
+                        fmt = "jsonl"
             with open_sdk(db_path, use_jieba) as sdk:
-                counts = sdk.import_json(text, merge_strategy=args.merge_strategy)
+                if fmt == "jsonl":
+                    counts = sdk.import_jsonl(text, merge_strategy=args.merge_strategy)
+                else:
+                    counts = sdk.import_json(text, merge_strategy=args.merge_strategy)
                 _print_json(counts)
             return 0
 

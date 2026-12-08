@@ -1353,3 +1353,168 @@ def test_temporal_filters_and_inspector_retry_refresh(tmp_path: Path) -> None:
     html = render_inspector_html()
     assert 'loadReviews();loadPinSuggestions()">重试连接' in html
 
+
+def test_entity_alias_fts_partial_recall_and_compound_prefilter(tmp_path: Path) -> None:
+    with MemLocket(tmp_path / "fts-entity-alias.db") as sdk:
+        ent = sdk.register_entity(
+            "汇报格式",
+            vault_id="work",
+            aliases=["引用格式", "进度百分比"],
+        )
+        mem = sdk.add(
+            "状态同步需给出完成比例与剩余清单",
+            vault_id="work",
+            memory_type="procedural",
+            entity_ids=[ent.entity_id],
+        )
+        # Partial 2-gram "汇报" appears only inside entity "汇报格式", not in content.
+        pack = sdk.pack("汇报一下当前做到哪了", vault_id="work")
+        assert any(item.memory_id == mem.memory_id for item in pack.l1_items)
+        # Alias 2-gram "引用" also hits FTS5 cleanly.
+        pack_alias = sdk.pack("引用规范怎么写", vault_id="work")
+        assert any(item.memory_id == mem.memory_id for item in pack_alias.l1_items)
+
+    # Compound Chinese pure-acknowledgment turns skip LLM noise; substantive turns do not.
+    for noise in ("好的谢谢", "收到，没问题", "嗯嗯好的收到", "知道了", "行，那就这样"):
+        assert prefilter_turn(noise).action == "skip_noise"
+    assert prefilter_turn("好的，改用 PostgreSQL 吧").action == "ingest"
+    assert prefilter_turn("别再问我确认细节了").correction_hint is True
+    assert prefilter_turn("千万别这样写，以后都先给结论").correction_hint is True
+
+
+def test_import_jsonl_idempotency_bitemporal_replaces_and_cli(tmp_path: Path) -> None:
+    jsonl_file = tmp_path / "rules.jsonl"
+    rows = [
+        {
+            "id": "rule-old",
+            "vault_id": "work",
+            "memory_type": "procedural",
+            "privacy_level": "normal",
+            "content": "Legacy rule: always pause before running tests",
+            "entities": ["ExecutionPolicy"],
+            "aliases": ["LegacyFlow"],
+        },
+        {
+            "id": "rule-new",
+            "vault_id": "work",
+            "memory_type": "procedural",
+            "privacy_level": "normal",
+            "is_pinned": True,
+            "content": "Current rule: run tests automatically before reporting",
+            "entities": ["ExecutionPolicy"],
+            "aliases": ["AutoFlow"],
+            "replaces": "rule-old",
+        },
+        {
+            "id": "rule-secret",
+            "vault_id": "life",
+            "memory_type": "semantic",
+            "privacy_level": "sensitive",
+            "content": "Private personal note kept sensitive",
+            "entities": ["PrivateTopic"],
+        },
+    ]
+    jsonl_file.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "jsonl-import.db"
+    assert cli.main(["import", str(jsonl_file), "--db", str(db_path)]) == 0
+    with MemLocket(db_path) as sdk:
+        all_rows = sdk.db.list_all_memories()
+        by_reason = {m.write_reason: m for m in all_rows}
+        assert by_reason["import:jsonl:rule-old"].status == MemoryStatus.DEPRECATED
+        assert by_reason["import:jsonl:rule-new"].status == MemoryStatus.ACTIVE
+        assert by_reason["import:jsonl:rule-new"].is_pinned is True
+        assert by_reason["import:jsonl:rule-secret"].privacy_level == PrivacyLevel.SENSITIVE
+
+        # Re-importing with skip_existing is 100% idempotent.
+        again = sdk.import_jsonl(jsonl_file.read_text(encoding="utf-8"), merge_strategy="skip_existing")
+        assert again["memories"] == 0
+        assert again["skipped"] == 3
+
+
+def test_structural_denoising_entity_dedup_bm25_prune_oversized_and_imbalanced_router(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "denoise.db"
+    with MemLocket(db_path) as sdk:
+        # 1. Case-insensitive entity upsert prevents duplicate entity rows in the same vault.
+        e1 = sdk.db.upsert_entity("work", "VectorStore", aliases=["索引引擎", "vs"])
+        e2 = sdk.db.upsert_entity("work", "vectorstore", aliases=["VS", "检索服务"])
+        assert e1.entity_id == e2.entity_id
+        assert e2.canonical_name == "VectorStore"
+        assert len([a for a in e2.aliases if a.casefold() == "vs"]) == 1
+
+        # Legacy DB duplicate cleanup via deduplicate_entities()
+        with sdk.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO entities(entity_id, vault_id, canonical_name, aliases_json, entity_type) VALUES (?, ?, ?, ?, ?)",
+                ("dup-ent-1", "work", "vectorstore", json.dumps(["legacy_alias"], ensure_ascii=False), "other"),
+            )
+        merged = sdk.db.deduplicate_entities()
+        assert merged == 1
+        ents = [e for e in sdk.db.list_all_entities() if e.canonical_name.casefold() == "vectorstore"]
+        assert len(ents) == 1
+        assert "legacy_alias" in ents[0].aliases
+
+        # 2. Relative BM25 tail pruning drops weak single-word FTS-only noise when >=3 hits exist.
+        strong = sdk.add(
+            "读取和渲染 PDF 文档必须使用 FastPDF 库，禁用旧接口名",
+            vault_id="work",
+        )
+        weak = sdk.add(
+            "年度季度汇报文件模板需要检查页码和目录，也支持导出 PDF",
+            vault_id="work",
+        )
+        weak2 = sdk.add(
+            "归档交接清单一律保存备份，必要时另存一份 PDF 副本",
+            vault_id="work",
+        )
+        # Add filler work memories so IDF differentiates "fastpdf/读取/渲染" from "PDF"
+        for idx in range(25):
+            sdk.add(f"日常工作项目条目 {idx}：归档编号与交付记录", vault_id="work")
+        pack = sdk.pack("PDF 读取和渲染使用 FastPDF 什么库", vault_id="work", total_budget=600)
+        packed_ids = {m.memory_id for m in pack.l1_items}
+        assert strong.memory_id in packed_ids
+        assert weak.memory_id not in packed_ids
+        assert weak2.memory_id not in packed_ids
+        assert any(
+            t.memory_id == weak.memory_id and t.reason == "LOW_RELEVANCE"
+            for t in pack.report.excluded
+        )
+
+        # 3. Oversized top-1 hit is head-truncated instead of dropped when L1 is empty.
+        long_mem = sdk.add(
+            "MegaToolSkill 安装配置与用法说明：" + ("详细参数与模板目录说明。" * 80),
+            vault_id="work",
+        )
+        tight_pack = sdk.pack("MegaToolSkill 安装配置", vault_id="work", total_budget=220)
+        assert len(tight_pack.l1_items) >= 1
+        assert tight_pack.l1_items[0].memory_id == long_mem.memory_id
+        assert tight_pack.l1_items[0].content.endswith("... [truncated]")
+        assert tight_pack.report.tokens_used["total"] <= 220
+        assert any(
+            s.memory_id == long_mem.memory_id and s.reason == "TOP_RRF_TRUNCATED"
+            for s in tight_pack.report.selected
+        )
+
+        # 4. Class-imbalanced adaptive router (28 work vs 4 life): work-only tokens stay positive,
+        #    pure-digit tokens are excluded, and shared tokens do not bias toward the smaller vault.
+        for idx in range(4):
+            sdk.add(f"手冲咖啡风味笔记 2026 第{idx}次记录，日常工作节奏分享", vault_id="life")
+        profile = sdk.router.explain_corpus_profile(top_n=50)
+        assert "2026" not in profile["weights"]["work"]
+        assert "2026" not in profile["weights"]["life"]
+        # "归档" appears only in work (25 docs) -> must have positive weight.
+        assert profile["weights"]["work"].get("归档", 0.0) > 0.65
+        # "手冲" appears only in life (4 docs) -> must have negative weight.
+        assert profile["weights"]["life"].get("手冲", 0.0) < -0.65
+        # Ambiguous "预算" in life query no longer forces work tie-break.
+        life_route = sdk.router.route("穿搭预算和风格")
+        assert life_route.primary_vault == "life"
+        assert life_route.is_mixed is False
+
+
+

@@ -56,15 +56,25 @@ _NO_WRITE_RE = re.compile("|".join(re.escape(x) for x in _NO_WRITE_TERMS), re.IG
 
 _CORRECTION_TERMS = (
     "以后一律",
+    "以后都",
     "不要再",
+    "别再",
+    "不要用",
+    "千万别",
     "记住下次",
+    "记住以后",
     "别用",
     "改用",
     "严禁",
+    "务必",
+    "默认都",
     "必须优先",
     "from now on",
     "always use",
+    "always ",
     "never use",
+    "never again",
+    "don't ever",
     "stop doing",
 )
 _CORRECTION_RE = re.compile("|".join(re.escape(x) for x in _CORRECTION_TERMS), re.IGNORECASE)
@@ -74,12 +84,17 @@ _NOISE_WORDS = {
     "好的",
     "好吧",
     "好呀",
+    "好嘞",
+    "好的呢",
     "收到",
+    "收到啦",
     "谢谢",
     "谢谢你",
     "感谢",
+    "辛苦了",
     "嗯",
     "嗯嗯",
+    "嗯好",
     "哦",
     "哦哦",
     "哈哈",
@@ -91,17 +106,33 @@ _NOISE_WORDS = {
     "再见",
     "拜拜",
     "可以",
+    "可以的",
     "行",
+    "行吧",
     "是",
+    "知道了",
+    "明白",
+    "明白了",
+    "懂了",
+    "了解",
     "没事",
     "没关系",
+    "没问题",
     "不客气",
+    "太好了",
+    "那就这样",
     "ok",
     "okay",
     "thanks",
     "thankyou",
     "thx",
+    "ty",
+    "np",
+    "sure",
+    "yep",
+    "alright",
     "gotit",
+    "soundsgood",
     "hello",
     "hi",
     "morning",
@@ -135,7 +166,22 @@ def _is_noise_segment(text: str) -> bool:
     normalized = _strip_punctuation_and_space(text)
     if not normalized:
         return True
-    return len(normalized) <= 6 and normalized in _NOISE_WORDS
+    if normalized in _NOISE_WORDS:
+        return True
+    # Allow short compound acknowledgments made 100% of pure noise tokens
+    # (e.g. "好的谢谢", "收到，没问题", "嗯嗯好的收到") without swallowing real facts.
+    n = len(normalized)
+    if n > 12:
+        return False
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for i in range(n):
+        if not dp[i]:
+            continue
+        for j in range(i + 1, min(n, i + 10) + 1):
+            if normalized[i:j] in _NOISE_WORDS:
+                dp[j] = True
+    return dp[n]
 
 
 class PrefilterResult(BaseModel):

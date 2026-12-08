@@ -38,6 +38,25 @@ HALF_LIFE_EPISODIC_DAYS = 30.0
 FLOOR_SEMANTIC = 0.60
 FLOOR_EPISODIC = 0.30
 PROCEDURAL_REVIEW_DAYS = 90.0
+FTS_MIN_RELATIVE_BM25 = 0.30
+FTS_PRUNE_MIN_TOP_BM25 = 5.0
+OVERSIZED_TRUNCATE_MIN_BUDGET = 80
+
+
+def _truncate_to_token_budget(text: str, token_budget: int) -> str:
+    """Head-truncate oversized text cleanly so top-1 recall is never starved."""
+    suffix = " ... [truncated]"
+    suffix_tokens = estimate_tokens(suffix)
+    target = max(16, token_budget - suffix_tokens)
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(text[:mid]) <= target:
+            lo = mid
+        else:
+            hi = mid - 1
+    head = text[:lo].rstrip()
+    return f"{head}{suffix}" if head else text[: max(1, min(len(text), 40))]
 
 
 def compute_decay(item: MemoryItem, now_utc: datetime) -> float:
@@ -198,6 +217,8 @@ class HybridRetriever:
             now_iso=now_iso,
         )
         fts_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(fts_hits)}
+        fts_scores = {mid: float(score) for mid, score in fts_hits}
+        top_fts_abs_bm25 = abs(fts_hits[0][1]) if fts_hits and fts_hits[0][1] < 0 else 0.0
 
         matched_eids = self.db.find_matching_entity_ids(query, allowed_vaults)
         ent_hits = self.db.entity_search(
@@ -255,6 +276,19 @@ class HybridRetriever:
             allowed, reject_reason = check_hard_gate(item, route, ancestors, now)
             if not allowed:
                 exclude(item, reject_reason or "BLOCKED")
+                continue
+
+            # Prune weak FTS-only tail matches when FTS returns a multi-hit tail (>=3)
+            # and the top FTS hit is strongly matched.
+            if (
+                len(fts_hits) >= 3
+                and mid in fts_ranks
+                and mid not in ent_ranks
+                and mid not in vec_ranks
+                and top_fts_abs_bm25 >= FTS_PRUNE_MIN_TOP_BM25
+                and abs(fts_scores.get(mid, 0.0)) < FTS_MIN_RELATIVE_BM25 * top_fts_abs_bm25
+            ):
+                exclude(item, "LOW_RELEVANCE")
                 continue
 
             ranks: dict[str, int] = {}
@@ -320,6 +354,8 @@ class HybridRetriever:
                 exclude(item, "DUPLICATE")
                 continue
             tokens = estimate_tokens(item.content)
+            pack_item = item
+            select_reason = "TOP_RRF"
             is_secondary = bool(route.is_mixed and route.secondary_vault and item.vault_id == route.secondary_vault)
             if is_secondary:
                 if secondary_used + tokens > secondary_budget:
@@ -328,11 +364,17 @@ class HybridRetriever:
                 secondary_used += tokens
             else:
                 if primary_used + tokens > primary_budget:
-                    exclude(item, "BUDGET_EXCEEDED")
-                    continue
+                    if not l1_items and primary_budget >= OVERSIZED_TRUNCATE_MIN_BUDGET:
+                        truncated = _truncate_to_token_budget(item.content, primary_budget)
+                        pack_item = item.model_copy(update={"content": truncated})
+                        tokens = estimate_tokens(pack_item.content)
+                        select_reason = "TOP_RRF_TRUNCATED"
+                    else:
+                        exclude(item, "BUDGET_EXCEEDED")
+                        continue
                 primary_used += tokens
 
-            l1_items.append(item)
+            l1_items.append(pack_item)
             seen_ids.add(item.memory_id)
             accepted_token_sets.append(item_tokens)
             l1_tokens += tokens
@@ -350,7 +392,7 @@ class HybridRetriever:
                     mention_count=item.mention_count,
                     mention_ema=round(compute_effective_mention_ema(item.mention_ema, item.last_mentioned_at, now), 4),
                     freq_boost=round(freq_boost, 6),
-                    reason="TOP_RRF",
+                    reason=select_reason,
                 )
             )
 
