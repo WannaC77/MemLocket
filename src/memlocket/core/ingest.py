@@ -184,6 +184,57 @@ def _is_noise_segment(text: str) -> bool:
     return dp[n]
 
 
+_ERROR_TRACE_HEADER_RE = re.compile(
+    r"(?:^|\n)\s*(?:"
+    r"traceback\s*\(most recent call last\):"
+    r"|(?:[a-z_][a-z0-9_]*(?:error|exception|panic|fault))(?:\s*[:：])"
+    r"|(?:错误|异常|报错)\s*[:：]"
+    r")",
+    re.IGNORECASE,
+)
+_STACK_FRAME_RE = re.compile(
+    r"(?:^|\n)\s*(?:"
+    r"file\s+[\"'][^\"']+[\"'],\s*line\s+\d+"
+    r"|at\s+[\w.$<>]+\s*\([^)]+:\d+(?::\d+)?\)"
+    r"|at\s+[^\s]+:\d+(?::\d+)?"
+    r"|在\s+[\w.$<>/\\-]+\s*第\s*\d+\s*行"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_error_trace(user_text: str, assistant_text: str = "") -> bool:
+    """Detect raw code/runtime error stack traces pasted without durable user rules.
+
+    Kept separate from ``prefilter_turn`` so Stage-1 prefilter action contracts
+    remain stable while Stage-2 deterministically blocks stack-trace noise writes.
+    """
+    text = (user_text or "").strip()
+    if not text or _CORRECTION_RE.search(text):
+        return False
+    if not _ERROR_TRACE_HEADER_RE.search(text):
+        return False
+    frame_matches = _STACK_FRAME_RE.findall(text)
+    if not frame_matches:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    # Require the pasted block to be predominantly error/stack-frame lines rather
+    # than a long durable preference note that happens to quote an error snippet.
+    trace_lines = 0
+    for line in lines:
+        if (
+            _ERROR_TRACE_HEADER_RE.search(line)
+            or _STACK_FRAME_RE.search(line)
+            or re.match(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\s*:", line)
+            or re.match(r"^\s*\^+\s*$", line)
+            or (len(line) <= 100 and any(tok in line for tok in ("(", ")", ":", "=>", "->", "=")))
+        ):
+            trace_lines += 1
+    return trace_lines / len(lines) >= 0.65
+
+
 class PrefilterResult(BaseModel):
     action: Literal["no_write", "skip_noise", "ingest"]
     reason: str
@@ -418,6 +469,18 @@ def gather_conflict_candidates(
         except Exception as exc:
             record_recall_error("vector", exc)
 
+    if len(ordered_ids) < 15:
+        try:
+            add_ids(
+                db.list_recent_active_memories(
+                    vault_id,
+                    limit=15,
+                    now_iso=now_iso,
+                )
+            )
+        except Exception as exc:
+            record_recall_error("recent", exc)
+
     by_id = db.get_memories_by_ids(ordered_ids)
     candidates: list[MemoryItem] = []
     for memory_id in ordered_ids:
@@ -440,15 +503,19 @@ def gather_conflict_candidates(
 # ---------------------------------------------------------------------------
 
 
-_SYSTEM_PROMPT = """你是 MemLocket 的记忆归并器。你必须只输出一个 JSON 对象，格式严格为：
+_SYSTEM_PROMPT = """你是 MemLocket 的记忆流入与归并把关器（Inflow & Consolidation Gatekeeper）。你必须只输出一个严格 JSON 对象，格式为：
 {"operations": [{"action": "ADD|UPDATE|MERGE|IGNORE", "target_memory_id": "...", "content": "...", "memory_type": "semantic|episodic|procedural", "privacy_level": "public|normal|sensitive", "context_scope": "...", "confidence": 0.0, "ttl_hours": null, "entities": [{"canonical_name": "...", "aliases": [], "entity_type": "other"}], "links": [{"target_memory_id": "...", "relation_type": "related_to", "strength": 0.8}], "reason": "..."}]}
 
-规则：
-1. 只可引用输入 existing_candidates 中出现的 target_memory_id；UPDATE/MERGE 必须给 target_memory_id。
-2. 对长期偏好、事实、计划的变化使用 UPDATE；对同一对象补充细节使用 MERGE；重复确认使用 IGNORE；全新信息使用 ADD。
-3. 临时状态不得伪装成长期偏好；不知道时宁可不写，不要编造。
-4. 不要输出 Markdown、解释或 JSON 之外的内容。
-5. 代码层会独立执行跨 Vault、置顶、短期 TTL、隐私混并等安全闸门；你的输出不能绕过它们。
+核心把关规则（必须严格遵守）：
+1. 【流入把关 · 严防噪音与一次性流水账】以下内容必须输出 IGNORE（content 留空），严禁强行 ADD：
+   - 纯代码报错堆栈、调试日志、礼貌寒暄、重复确认、无长期价值的临时闲聊；
+   - 随手附带的旁白背景材料、文件夹常规说明、公共设施/周边环境杂项（如停车场拥挤度、食堂/店铺营业时间、他人泛泛建议或与用户决策无关的补充观察）；
+   - 未确立长期规则或硬性约束的单次日常流水账（如单次饮食记录、单次行程流水、单次身体读数或一次性偶发事件）。
+2. 【处理把关 · 严禁旧事实污染新记忆】当用户的计划、方案、规则、偏好、饮食、行程或配置发生变更时，必须优先检查 existing_candidates，引用被替代旧条目的 target_memory_id 执行 UPDATE（不得另起炉灶 ADD 留下失效旧条）。新记忆的 content **只能陈述当前最新生效的事实**，**严禁在 content 中提及、引用、对比或复述任何已作废/被替代的旧方案**（例如禁止写“不再使用旧方案X”“替代原计划Y”“instead of / replacing previous Z”）；历史版本已由数据库双时态自动保存，绝不可抄进新正文。
+3. 【高保真精炼压缩】每条记忆保持简洁（通常 1–2 句高密度陈述），但必须原样保留所有精确事实：具体日期/时间、数字/天数/频次、专有名词/地点/人员、药物/饮食/材料清单与硬性约束；既不得遗漏关键条件，也不得编造原文未提及的细节。
+4. 【克制归并 · 避免冗余膨胀】同一主题补充新细节时，优先对已有候选执行 MERGE（整合成一条干净完整、无重复的最新陈述），不要每轮对话都盲目 ADD；无新增有效信息时输出 IGNORE。
+5. 【实体与别名】为每条 ADD/UPDATE/MERGE 提取 1–3 个核心 entities（含简短自然口语 aliases），便于精准召回。
+6. 【安全边界】只可引用 existing_candidates 中真实出现的 target_memory_id；UPDATE/MERGE 必须提供 target_memory_id；临时状态必须设合理 ttl_hours，不得伪装成长期偏好；不要输出 Markdown、解释或 JSON 之外的任何字符；代码层仍会独立执行跨 Vault、置顶、短期 TTL、隐私混并等硬闸门。
 """
 
 
@@ -832,7 +899,7 @@ class ConsolidationEngine:
                 raw, meta = self.llm.chat_json(
                     _SYSTEM_PROMPT,
                     user_prompt,
-                    max_tokens=2048,
+                    max_tokens=4096,
                 )
                 last_meta = meta if isinstance(meta, dict) else {}
                 data = extract_json_loose(raw) if isinstance(raw, str) else raw
@@ -946,6 +1013,16 @@ class ConsolidationEngine:
                 entity_ids = self._resolve_entity_ids(vault_id, operation.entities, references)
 
             if action == "ADD":
+                if _is_pure_error_trace(user_text):
+                    return (
+                        OperationOutcome(
+                            index=index,
+                            action="IGNORE",
+                            status="ignored",
+                            reason="pure_error_trace_noise",
+                        ),
+                        False,
+                    )
                 content = operation.content.strip() or user_text.strip()
                 if not content:
                     return self._rejected(index, action, "REJECTED_EMPTY_CONTENT", None), False

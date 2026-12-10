@@ -1516,5 +1516,167 @@ def test_structural_denoising_entity_dedup_bm25_prune_oversized_and_imbalanced_r
         assert life_route.primary_vault == "life"
         assert life_route.is_mixed is False
 
+        # 5. LLM inflow/consolidation gatekeeper prompt explicitly governs stack-trace IGNORE
+        #    and forbids repeating superseded/obsolete plans inside updated memory content.
+        from memlocket.core.ingest import _SYSTEM_PROMPT
+
+        assert "报错堆栈" in _SYSTEM_PROMPT
+        assert "IGNORE" in _SYSTEM_PROMPT
+        assert "严禁在 content 中提及" in _SYSTEM_PROMPT
+
+
+def test_v022_hybrid_denoising_stage2_trace_gate_and_jsonl_vectors(tmp_path: Path) -> None:
+    """Verify v0.2.2 structural denoising, conflict fallback, JSONL vectors, and LLM retry."""
+    from memlocket.core.ingest import gather_conflict_candidates, prefilter_turn
+    from memlocket.core.llm import LLMConfig, OpenAICompatLLM
+    from memlocket.core.vector import HashTestEmbedder
+
+    # 1. Hybrid retrieval drops low-similarity vector-only collisions on unrelated queries
+    #    while preserving genuine matches and auditing every drop as LOW_RELEVANCE.
+    with MemLocket(tmp_path / "denoise_hybrid.db", embedder=HashTestEmbedder(dim=256)) as sdk:
+        coding = sdk.add(
+            "代码交付先给最小可运行示例和逐步说明；出错先给诊断命令；优先 MVP。",
+            vault_id="work",
+            memory_type="procedural",
+        )
+        noise_a = sdk.add(
+            "工具选型前先核算费用；优先采用成熟开源方案，不足时再考虑自研。",
+            vault_id="work",
+            memory_type="procedural",
+        )
+        noise_b = sdk.add(
+            "自动化流程默认走完常规步骤；遇到授权确认节点交回人工处理。",
+            vault_id="work",
+            memory_type="procedural",
+        )
+        noise_c = sdk.add(
+            "夜间批处理脚本定时运行；次日由团队统一验收日志输出。",
+            vault_id="work",
+            memory_type="procedural",
+        )
+        # Seed realistic vault background so SQLite FTS5 BM25 IDF reflects a real workspace.
+        for idx in range(16):
+            sdk.add(
+                f"合成测试规则编号 {idx}：项目目录结构、构建日志与发布规范保持统一风格。",
+                vault_id="work",
+                memory_type="semantic",
+            )
+
+        # Unrelated chitchat must not pull vector-only hash collisions into L1.
+        chitchat_pack = sdk.pack("随便聊聊天气", vault_id="work")
+        assert len(chitchat_pack.l1_items) == 0
+
+        # Focused query selects the true match and prunes weak single-bigram & vec-only tails.
+        focused_pack = sdk.pack("MVP 代码 诊断命令 可运行示例", vault_id="work")
+        selected_ids = {item.memory_id for item in focused_pack.l1_items}
+        assert coding.memory_id in selected_ids
+        assert noise_a.memory_id not in selected_ids
+        assert noise_b.memory_id not in selected_ids
+        assert noise_c.memory_id not in selected_ids
+        assert any(
+            trace.reason == "LOW_RELEVANCE"
+            for trace in focused_pack.report.excluded
+        )
+
+    # 2. Stage-2 pure error-trace gate blocks raw stack traces deterministically
+    #    without altering Stage-1 prefilter_turn's "ingest" contract.
+    class _AlwaysAddLLM:
+        def chat_json(self, system_prompt: str, user_prompt: str, max_tokens: int | None = None):
+            return (
+                {
+                    "operations": [
+                        {
+                            "action": "ADD",
+                            "content": "Erroneously added stack trace",
+                            "confidence": 0.9,
+                            "reason": "adversarial_mock",
+                        }
+                    ]
+                },
+                {"llm_calls": 1},
+            )
+
+    with MemLocket(tmp_path / "trace_gate.db") as sdk:
+        traces = [
+            'Traceback (most recent call last):\n  File "worker.py", line 88, in run\n    x = fetch()\nConnectionResetError: reset',
+            '错误：数组下标越界\n  在 parse_rows 第 142 行\n  在 load_batch 第 67 行',
+            'TypeError: cannot read properties of undefined (reading "map")\n    at renderRows (table.js:204:18)\n    at commitRoot (react-dom.js:1190:7)',
+        ]
+        for raw_trace in traces:
+            assert prefilter_turn(raw_trace).action == "ingest"
+            res = sdk.ingest_turn(raw_trace, vault_id="work", llm=_AlwaysAddLLM())
+            assert res.status == "success"
+            assert res.operations[0].status == "ignored"
+            assert res.operations[0].reason == "pure_error_trace_noise"
+        assert sdk.db.list_all_memories() == []
+
+        # A durable correction referencing an error must NOT be swallowed.
+        durable = "以后一律先给诊断命令再改代码，不要只贴 TypeError:\n  at run (app.js:12:3)"
+        res_ok = sdk.ingest_turn(durable, vault_id="work", llm=_AlwaysAddLLM())
+        assert res_ok.status == "success"
+        assert res_ok.operations[0].status == "executed"
+        assert len(sdk.db.list_all_memories()) == 1
+
+    # 3. Conflict recall falls back to recent active same-vault memories even with zero lexical overlap.
+    with MemLocket(tmp_path / "conflict_fallback.db") as sdk:
+        old_plan = sdk.add("原计划十月去成都分公司驻场半年。", vault_id="life")
+        candidates, _ = gather_conflict_candidates(
+            sdk,
+            "明年一月改去杭州总部，十二月退租。",
+            "life",
+        )
+        assert any(c.memory_id == old_plan.memory_id for c in candidates)
+
+    # 4. import_jsonl rebuilds vector index automatically in Hybrid mode.
+    with MemLocket(tmp_path / "jsonl_vec.db", embedder=HashTestEmbedder(dim=256)) as sdk:
+        jsonl = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "r-1",
+                        "vault_id": "work",
+                        "memory_type": "procedural",
+                        "content": "代码评审先检查并发安全与事务边界。",
+                        "entities": ["代码评审"],
+                        "aliases": ["review"],
+                    },
+                    ensure_ascii=False,
+                )
+            ]
+        )
+        stats = sdk.import_jsonl(jsonl)
+        assert stats["memories"] == 1
+        assert sdk.vector_index is not None
+        assert len(sdk.vector_index) == 1
+
+    # 5. OpenAICompatLLM doubles max_tokens on truncated non-empty JSON with finish_reason='length'.
+    cfg = LLMConfig(api_key="test-key", base_url="https://example.invalid/v1", model="mock-reasoning", max_tokens=512)
+    client = OpenAICompatLLM(cfg)
+    seen_budgets: list[int] = []
+
+    def _fake_request(request: Any) -> dict[str, Any]:
+        payload = json.loads(request.data.decode("utf-8"))
+        seen_budgets.append(int(payload["max_tokens"]))
+        if len(seen_budgets) == 1:
+            return {
+                "model": "mock-reasoning",
+                "choices": [{"finish_reason": "length", "message": {"content": '{"operations": [{"action": "ADD"'}}],
+                "usage": {},
+            }
+        return {
+            "model": "mock-reasoning",
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"operations": []}'}}],
+            "usage": {},
+        }
+
+    client._request_once = _fake_request  # type: ignore[method-assign]
+    parsed, meta = client.chat_json("sys", "usr", max_tokens=512)
+    assert parsed == {"operations": []}
+    assert meta["finish_reason"] == "stop"
+    assert seen_budgets == [512, 1024]
+
+
+
+
 
 

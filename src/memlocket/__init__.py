@@ -49,4 +49,4 @@ __all__ = [
     "gather_conflict_candidates",
     "prefilter_turn",
 ]
-__version__ = "0.2.1"
+__version__ = "0.2.2"

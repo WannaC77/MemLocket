@@ -740,6 +740,9 @@ class GovernanceService:
                     existing_by_rule_id[rule_id] = stored
                 existing_by_vault_content[(vault_id, content)] = stored
 
+        if stats["memories"] > 0 and self.sdk.embedder is not None and self.sdk.vector_index is not None:
+            self.sdk.rebuild_vectors()
+
         return stats
 
 

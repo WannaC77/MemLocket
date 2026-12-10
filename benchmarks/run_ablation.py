@@ -37,7 +37,7 @@ from benchmarks.memguard_bench.loader import (
 from benchmarks.memguard_bench.schema import BenchCase
 
 OFFLINE_COMMAND = "PYTHONUTF8=1 python benchmarks/run_ablation.py --mode offline --output-dir benchmarks/results --verify-thresholds"
-LIVE_COMMAND = "PYTHONUTF8=1 python benchmarks/run_ablation.py --mode live --output-dir benchmarks/results --limit 5 --verify-thresholds"
+LIVE_COMMAND = "PYTHONUTF8=1 python benchmarks/run_ablation.py --mode live --output-dir benchmarks/results --limit 15 --verify-thresholds"
 EXTERNAL_COMMANDS = [
     "PYTHONUTF8=1 python benchmarks/external_adapters/locomo_longmemeval.py --dataset locomo --input benchmarks/external_adapters/fixtures/locomo_sample.json --output build/locomo_predictions.jsonl --mode offline",
     "PYTHONUTF8=1 python benchmarks/external_adapters/locomo_longmemeval.py --dataset longmemeval --input benchmarks/external_adapters/fixtures/longmemeval_sample.json --output build/longmemeval_predictions.jsonl --mode offline",
@@ -205,7 +205,7 @@ def render_markdown(board: dict[str, Any]) -> str:
         "```",
         "",
         "- Offline mode is a deterministic context-quality proxy. It does not generate paid LLM answers and does not report a live win rate.",
-        "- Live mode uses `deepseek-v4.1-flash` through `memlocket.core.llm.OpenAICompatLLM`, randomised A/B candidate order, and a label-sanitised blind rubric judge.",
+        f"- Live mode uses `{os.environ.get('MEMLOCKET_LLM_MODEL', 'deepseek-v4.1-flash')}` through `memlocket.core.llm.OpenAICompatLLM`, randomised A/B candidate order, and a label-sanitised blind rubric judge.",
         "- LoCoMo and LongMemEval are supplied only as synthetic format-smoke fixtures in this release. No official leaderboard number is claimed.",
         "- External adapters can be run with the commands below; real datasets and API keys are user-supplied.",
         "",

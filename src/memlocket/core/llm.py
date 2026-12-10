@@ -7,6 +7,7 @@ import os
 import random
 import re
 import time
+import uuid
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -134,6 +135,26 @@ class OpenAICompatLLM:
 
     def __init__(self, config: LLMConfig | None = None) -> None:
         self.config = config or LLMConfig.from_env()
+        self.extra_headers: dict[str, str] = {}
+        raw_headers = os.environ.get("MEMLOCKET_LLM_HEADERS_JSON", "").strip()
+        if raw_headers:
+            try:
+                parsed_headers = json.loads(raw_headers)
+                if isinstance(parsed_headers, dict):
+                    self.extra_headers = {str(k): str(v) for k, v in parsed_headers.items()}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                self.extra_headers = {}
+        self.extra_headers.setdefault("User-Agent", "MemLocket/0.2.2")
+        if "opencode.ai" in self.config.base_url.lower() and "x-opencode-session" not in self.extra_headers:
+            self.extra_headers["x-opencode-session"] = (
+                os.environ.get("MEMLOCKET_LLM_SESSION_ID") or f"memlocket-{uuid.uuid4().hex[:16]}"
+            )
+
+    def with_session(self, session_id: str) -> "OpenAICompatLLM":
+        clone = OpenAICompatLLM(self.config)
+        clone.extra_headers = dict(self.extra_headers)
+        clone.extra_headers["x-opencode-session"] = str(session_id)
+        return clone
 
     def _request_once(self, request: urllib.request.Request) -> dict[str, Any]:
         with urllib.request.urlopen(request, timeout=self.config.timeout_sec) as response:
@@ -148,6 +169,7 @@ class OpenAICompatLLM:
         system_prompt: str,
         user_prompt: str,
         max_tokens: int | None = None,
+        _length_retry: int = 0,
     ) -> tuple[Any, dict[str, Any]]:
         """Invoke chat completions with up to two transient-error retries."""
         if not self.config.api_key:
@@ -172,6 +194,7 @@ class OpenAICompatLLM:
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.config.api_key}",
+                **self.extra_headers,
             },
             method="POST",
         )
@@ -212,14 +235,35 @@ class OpenAICompatLLM:
         message = choice.get("message", {})
         content = message.get("content") if isinstance(message, dict) else ""
         finish_reason = choice.get("finish_reason")
+        effective_max = int(max_tokens or self.config.max_tokens)
+
+        def _retry_for_length() -> tuple[Any, dict[str, Any]] | None:
+            if finish_reason == "length" and _length_retry < 2 and effective_max < 32768:
+                return self.chat_json(
+                    system_prompt,
+                    user_prompt,
+                    max_tokens=min(effective_max * 2, 32768),
+                    _length_retry=_length_retry + 1,
+                )
+            return None
+
         if not content and finish_reason == "length":
+            retried = _retry_for_length()
+            if retried is not None:
+                return retried
             raise RuntimeError(
                 "LLM content empty with finish_reason='length' (reasoning budget exhausted); increase max_tokens"
             )
         if isinstance(content, (dict, list)):
             parsed = content
         else:
-            parsed = extract_json_loose(str(content or ""))
+            try:
+                parsed = extract_json_loose(str(content or ""))
+            except ValueError:
+                retried = _retry_for_length()
+                if retried is not None:
+                    return retried
+                raise
         meta = {
             "model": raw.get("model", self.config.model),
             "finish_reason": finish_reason,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import platform
 import random
 import re
@@ -11,9 +12,11 @@ import statistics
 import sys
 import tempfile
 import time
+import uuid
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal
@@ -38,6 +41,14 @@ from memlocket.core.ingest import prefilter_turn
 from memlocket.core.llm import extract_json_loose
 from memlocket.core.models import MemoryStatus
 from memlocket.core.tokenizer import estimate_tokens
+
+# Reasoning-capable live models spend part of the completion budget on hidden
+# reasoning tokens before emitting the JSON object.  A 512-token cap can yield
+# finish_reason="length" with empty content, so live answer/judge calls need a
+# separate, explicit budget rather than the short offline/mock assumption.
+LIVE_JUDGE_MAX_TOKENS = 8192
+LIVE_ANSWER_MAX_TOKENS = 4096
+
 
 CATEGORY_ORDER = [
     "bitemporal_conflict",
@@ -230,7 +241,7 @@ class BlindRubricJudge:
             name_a, name_b, answer_a, answer_b = name_b, name_a, answer_b, answer_a
         prompt = self.build_prompt(question, rubric, answer_a, answer_b)
         self.last_prompt = prompt
-        raw, meta = self.llm.chat_json(self.system_prompt, prompt, max_tokens=512)
+        raw, meta = self.llm.chat_json(self.system_prompt, prompt, max_tokens=LIVE_JUDGE_MAX_TOKENS)
         data = _json_object(raw)
         prompt_tokens, completion_tokens, calls = _usage(meta)
         self.prompt_tokens += prompt_tokens
@@ -542,7 +553,9 @@ def evaluate_case(
                             "must_exclude_count": len(exclude_hits),
                         }
                     )
-                    if mode == "live":
+                    if mode == "live" and system_name in {"memlocket_hybrid", "flat_rag"}:
+                        # Only these two candidates enter the blind A/B judge; skip
+                        # unused live answers for the other systems to keep the run tractable.
                         if llm is None:
                             raise RuntimeError("live QA requires an injected LLM")
                         answer, answer_meta = _answer_with_llm(llm, case, query_result.context)
@@ -588,9 +601,17 @@ def _answer_with_llm(llm: Any, case: BenchCase, context: str) -> tuple[str, dict
         indent=2,
     )
     raw, meta = llm.chat_json(
-        "Answer the user question from the supplied memory context. Return one strict JSON object with an answer field.",
+        (
+            "You are MemLocket's grounded answer gatekeeper. Answer the user question using ONLY "
+            "the current active facts explicitly stated in the supplied memory context. "
+            "Include every concrete detail relevant to the question (dates, times, durations, counts, "
+            "materials, constraints, and requirements) without omission. "
+            "NEVER invent or infer unstated details, and NEVER mention, quote, or compare against "
+            "superseded, obsolete, or cancelled earlier plans. "
+            "Return one strict JSON object with a single 'answer' string field."
+        ),
         user_prompt,
-        max_tokens=512,
+        max_tokens=LIVE_ANSWER_MAX_TOKENS,
     )
     data = _json_object(raw)
     answer = str(data.get("answer", "")).strip()
@@ -986,18 +1007,29 @@ def evaluate_cases(
             members = members[: max(0, int(limit))]
         selected_cases.extend(members)
     results: list[CaseEvalResult] = []
-    for case in selected_cases:
-        for system_name in selected_systems:
-            results.append(
-                evaluate_case(
-                    system_name,
-                    case,
-                    mode=mode,
-                    embedder=embedder,
-                    llm=llm,
-                    seed=seed,
-                )
+    max_workers = int(os.environ.get("MEMLOCKET_BENCH_MAX_WORKERS", "1") or "1")
+    if mode == "live" and max_workers > 1:
+        pairs = [(case, system_name) for case in selected_cases for system_name in selected_systems]
+
+        def _evaluate_pair(pair: tuple[BenchCase, str]) -> CaseEvalResult:
+            case, system_name = pair
+            return evaluate_case(
+                system_name,
+                case,
+                mode=mode,
+                embedder=embedder,
+                llm=(llm.with_session(f"memlocket-{case.case_id}-{system_name}-{uuid.uuid4().hex[:8]}") if hasattr(llm, "with_session") else llm),
+                seed=seed,
             )
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(pool.map(_evaluate_pair, pairs))
+    else:
+        for case in selected_cases:
+            for system_name in selected_systems:
+                results.append(
+                    evaluate_case(system_name, case, mode=mode, embedder=embedder, llm=llm, seed=seed)
+                )
     live_judging = None
     if mode == "live":
         live_judging = run_live_blind_judging(results, selected_cases, judge_llm=(judge_llm or llm), seed=seed)

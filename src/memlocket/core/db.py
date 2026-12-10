@@ -1053,6 +1053,32 @@ class MemoryDB:
         ).fetchall()
         return {str(row["memory_id"]) for row in rows}
 
+    def list_recent_active_memories(
+        self,
+        vault_id: str,
+        limit: int = 15,
+        now_iso: str | None = None,
+    ) -> list[str]:
+        """Return most recently updated active memory IDs in one vault."""
+        if limit <= 0:
+            return []
+        clean_vault = vault_id.strip("/")
+        now_value = now_iso or utc_now_iso()
+        rows = self._conn.execute(
+            """
+            SELECT memory_id FROM memories
+            WHERE vault_id = ?
+              AND status = 'active'
+              AND valid_to IS NULL
+              AND valid_from <= ?
+              AND (ttl_expires_at IS NULL OR ttl_expires_at > ?)
+            ORDER BY updated_at DESC, created_at DESC
+            LIMIT ?
+            """,
+            (clean_vault, now_value, now_value, limit),
+        ).fetchall()
+        return [str(row["memory_id"]) for row in rows]
+
     def fetch_l0_pinned(
         self,
         vault_ids: list[str],

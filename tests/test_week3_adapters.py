@@ -257,8 +257,10 @@ def test_mcp_server_stdio_full_protocol(tmp_path: Path):
         parse_errors = [response for response in responses if "error" in response and response.get("id") is None]
         assert parse_errors and parse_errors[-1]["error"]["code"] == -32700
 
+        from memlocket import __version__ as memlocket_version
+
         assert by_id[1]["result"]["protocolVersion"] == "2024-11-05"
-        assert by_id[1]["result"]["serverInfo"] == {"name": "memlocket", "version": "0.2.1"}
+        assert by_id[1]["result"]["serverInfo"] == {"name": "memlocket", "version": memlocket_version}
         tool_names = [tool["name"] for tool in by_id[2]["result"]["tools"]]
         assert len(tool_names) == 8
         assert tool_names == [

@@ -13,3 +13,8 @@ build/
 .env
 .pytest_tmp/
 pytest-of-*/
+memguard-case-*/
+tmptpr*/
+*.bak-*
+benchmarks/results/prev-*/
+benchmarks/results/live_run_*.log

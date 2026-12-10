@@ -165,6 +165,32 @@ _TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# --- Scope guard: DSH sidecar boundary ---------------------------------------
+# MemLocket runs *next to* the harness, not *inside* it: separate process,
+# separate SQLite file (~/.memlocket/memlocket.db), separate recall pipeline.
+# The harness main-memory path is:
+#     write -> memory_review_submit (dsh-memory-plus gate) / memory_remember
+#     read  -> system-prompt section rendered by dsh-memory-plus
+# These tools deliberately share the short names memory_recall / memory_remember
+# / memory_forget, so without an explicit note the model can "successfully"
+# persist a fact into the observation dataset and still lose it for the session.
+# That is a routing error, not a storage error. Stamp every description so the
+# boundary stays visible exactly where the choice is made.
+_TOOL_SCOPE_NOTE = (
+    "SCOPE: MemLocket observation sidecar (mcp__memlocket__*). Data lives only in "
+    "~/.memlocket/memlocket.db: it never enters the DSH system prompt and is not read "
+    "by dsh-plugin-memory / dsh-memory-plus. Use for vault inspection, dataset "
+    "collection (e.g. for Antigravity), or when the user explicitly asks for "
+    "MemLocket. For memory the harness should actually remember, use the unprefixed "
+    "memory_remember / memory_review_submit tools; writing here does not persist it "
+    "for the session."
+)
+
+for _tool in _TOOLS:
+    _desc = str(_tool.get("description", "")).strip()
+    if _TOOL_SCOPE_NOTE not in _desc:
+        _tool["description"] = f"{_desc} {_TOOL_SCOPE_NOTE}".strip()
+
 
 def _json_default(value: Any) -> Any:
     if hasattr(value, "model_dump"):

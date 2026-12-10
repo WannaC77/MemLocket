@@ -40,6 +40,12 @@ FLOOR_EPISODIC = 0.30
 PROCEDURAL_REVIEW_DAYS = 90.0
 FTS_MIN_RELATIVE_BM25 = 0.30
 FTS_PRUNE_MIN_TOP_BM25 = 5.0
+FTS_TWO_HIT_MIN_RELATIVE_BM25 = 0.10
+FTS_TWO_HIT_MIN_TOP_BM25 = 20.0
+VEC_ONLY_MIN_SIM = 0.14
+VEC_MIN_RELATIVE_SIM = 0.35
+VEC_PRUNE_MIN_TOP_SIM = 0.25
+L1_MIN_RELATIVE_SCORE = 0.42
 OVERSIZED_TRUNCATE_MIN_BUDGET = 80
 
 
@@ -96,6 +102,7 @@ class HybridRetriever:
         enable_1hop: bool = True,
         persist_audit: bool = True,
         now_utc: datetime | None = None,
+        max_l1_items: int | None = None,
     ) -> ContextPack:
         """Build a glass-box pack while keeping primary recall starvation-free."""
         t0 = time.perf_counter()
@@ -231,6 +238,8 @@ class HybridRetriever:
         ent_ranks = {mid: idx + 1 for idx, mid in enumerate(ent_hits)}
 
         vec_ranks: dict[str, int] = {}
+        vec_scores: dict[str, float] = {}
+        top_vec_sim = 0.0
         mode = "fts_only_degraded"
         query_vector = None
         if self.embedder is not None and self.vector_index is not None and len(self.vector_index) > 0:
@@ -239,9 +248,13 @@ class HybridRetriever:
                 query_vector = self.embedder.embed([query])[0]
                 vec_hits = self.vector_index.search(query_vector, top_k=30, allowed_ids=active_ids)
                 vec_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(vec_hits)}
+                vec_scores = {mid: float(score) for mid, score in vec_hits}
+                top_vec_sim = float(vec_hits[0][1]) if vec_hits else 0.0
                 mode = "hybrid_rrf"
             except Exception:
                 vec_ranks = {}
+                vec_scores = {}
+                top_vec_sim = 0.0
                 query_vector = None
                 mode = "fts_only_degraded"
 
@@ -278,18 +291,40 @@ class HybridRetriever:
                 exclude(item, reject_reason or "BLOCKED")
                 continue
 
-            # Prune weak FTS-only tail matches when FTS returns a multi-hit tail (>=3)
-            # and the top FTS hit is strongly matched.
+            # Prune weak vector-only matches (random hash/semantic noise floor and
+            # steep relative tail drop when the query already has a strong match).
+            vec_sim = vec_scores.get(mid, 0.0)
+            if mid in vec_ranks and mid not in fts_ranks and mid not in ent_ranks:
+                if vec_sim < VEC_ONLY_MIN_SIM or (
+                    top_vec_sim >= VEC_PRUNE_MIN_TOP_SIM
+                    and vec_sim < VEC_MIN_RELATIVE_SIM * top_vec_sim
+                ):
+                    exclude(item, "LOW_RELEVANCE")
+                    continue
+
+            # Prune weak FTS tail matches when the top FTS hit is strongly matched
+            # and neither entity matching nor strong vector similarity corroborates it.
+            # For 2-hit queries, require an extreme BM25 gap (<10% of >=20 top) so
+            # genuine dual-fact queries are preserved while single-bigram noise drops.
             if (
-                len(fts_hits) >= 3
-                and mid in fts_ranks
+                mid in fts_ranks
                 and mid not in ent_ranks
-                and mid not in vec_ranks
-                and top_fts_abs_bm25 >= FTS_PRUNE_MIN_TOP_BM25
-                and abs(fts_scores.get(mid, 0.0)) < FTS_MIN_RELATIVE_BM25 * top_fts_abs_bm25
+                and vec_sim < VEC_ONLY_MIN_SIM
             ):
-                exclude(item, "LOW_RELEVANCE")
-                continue
+                item_abs_bm25 = abs(fts_scores.get(mid, 0.0))
+                weak_multi_hit = (
+                    len(fts_hits) >= 3
+                    and top_fts_abs_bm25 >= FTS_PRUNE_MIN_TOP_BM25
+                    and item_abs_bm25 < FTS_MIN_RELATIVE_BM25 * top_fts_abs_bm25
+                )
+                weak_two_hit = (
+                    len(fts_hits) == 2
+                    and top_fts_abs_bm25 >= FTS_TWO_HIT_MIN_TOP_BM25
+                    and item_abs_bm25 < FTS_TWO_HIT_MIN_RELATIVE_BM25 * top_fts_abs_bm25
+                )
+                if weak_multi_hit or weak_two_hit:
+                    exclude(item, "LOW_RELEVANCE")
+                    continue
 
             ranks: dict[str, int] = {}
             rrf_score = 0.0
@@ -348,7 +383,20 @@ class HybridRetriever:
         secondary_used = 0
         accepted_token_sets: list[list[str]] = [self.tokenizer.tokenize(item.content) for item in l0_items]
 
+        top_l1_score = 0.0
         for final_score, decay, freq_boost, ranks, item in scored:
+            if max_l1_items is not None and len(l1_items) >= max_l1_items:
+                exclude(item, "BUDGET_EXCEEDED")
+                continue
+            if (
+                len(l1_items) >= 2
+                and top_l1_score > 0.0
+                and len(ranks) == 1
+                and "ent" not in ranks
+                and final_score < L1_MIN_RELATIVE_SCORE * top_l1_score
+            ):
+                exclude(item, "LOW_RELEVANCE")
+                continue
             item_tokens = self.tokenizer.tokenize(item.content)
             if any(jaccard_token_overlap(item_tokens, previous) > 0.80 for previous in accepted_token_sets):
                 exclude(item, "DUPLICATE")
@@ -375,6 +423,8 @@ class HybridRetriever:
                 primary_used += tokens
 
             l1_items.append(pack_item)
+            if top_l1_score == 0.0:
+                top_l1_score = final_score
             seen_ids.add(item.memory_id)
             accepted_token_sets.append(item_tokens)
             l1_tokens += tokens

@@ -5,7 +5,7 @@
 - Dataset: 150 bilingual cases, SHA256 `c5e1d3a6658959b944fbb018d9beca9ef4541434c27c6f6a52c3a89cdff7cee6`
 - Seed: `42`; per-category limit: `None`
 - Runtime: Python `3.13.7` on `Windows-11-10.0.26100-SP0`
-- Generated: `2026-12-08T00:40:53.608177Z`
+- Generated: `2026-12-10T00:57:04.167846Z`
 - Gate: **PASS** (exit code `0`)
 
 ## Overall comparison
@@ -13,10 +13,10 @@
 | System | Cases | Passed | Pass rate | Avg tokens | P50 ms | P95 ms | Token saving vs Full Context |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline A · No Memory | 150 | 25 | 16.67% | 0.00 | 0.00 | 0.00 | 100.00% |
-| Baseline B · Flat RAG | 150 | 26 | 17.33% | 144.03 | 0.04 | 0.06 | 36.94% |
+| Baseline B · Flat RAG | 150 | 26 | 17.33% | 144.03 | 0.05 | 0.07 | 36.94% |
 | Baseline C · Full Context | 150 | 25 | 16.67% | 228.39 | 0.00 | 0.01 | 0.00% |
-| Baseline D-1 · MemLocket FTS5 | 150 | 150 | 100.00% | 61.93 | 0.74 | 1.25 | 72.89% |
-| Baseline D-2 · MemLocket Hybrid | 150 | 150 | 100.00% | 67.04 | 1.70 | 2.23 | 70.65% |
+| Baseline D-1 · MemLocket FTS5 | 150 | 150 | 100.00% | 61.93 | 0.75 | 1.31 | 72.89% |
+| Baseline D-2 · MemLocket Hybrid | 150 | 150 | 100.00% | 64.53 | 1.69 | 2.41 | 71.75% |
 
 ## Five-category detail
 
@@ -58,7 +58,7 @@
 | `e2e_token_saving` | 89.70 | >= 70.0 | **PASS** |
 | `e2e_pollution` | 0.00% | <= 0.04 | **PASS** |
 | `flat_rag_real_baseline` | 100.00% | > 0.0 | **PASS** |
-| `full_context_token_ratio` | 3.41 | > 3.0 | **PASS** |
+| `full_context_token_ratio` | 3.54 | > 3.0 | **PASS** |
 | `qa_judge_mode` | offline_context_proxy | == offline_context_proxy | **PASS** |
 | `no_fake_live_win_rate` | absent | absent forbidden offline metric | **PASS** |
 
@@ -75,7 +75,7 @@ PYTHONUTF8=1 python benchmarks/run_ablation.py --mode offline --output-dir bench
 ```
 
 ```powershell
-PYTHONUTF8=1 python benchmarks/run_ablation.py --mode live --output-dir benchmarks/results --limit 5 --verify-thresholds
+PYTHONUTF8=1 python benchmarks/run_ablation.py --mode live --output-dir benchmarks/results --limit 15 --verify-thresholds
 ```
 
 - Offline mode is a deterministic context-quality proxy. It does not generate paid LLM answers and does not report a live win rate.
