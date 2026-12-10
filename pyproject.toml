@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memlocket"
-version = "0.2.2"
+version = "0.2.3"
 description = "Local-first, Vault-isolated, and auditable memory engine for every AI agent."
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1676,6 +1676,48 @@ def test_v022_hybrid_denoising_stage2_trace_gate_and_jsonl_vectors(tmp_path: Pat
     assert seen_budgets == [512, 1024]
 
 
+def test_v030_zero_bm25_ghost_rank_and_single_channel_tail_pruning(tmp_path: Path) -> None:
+    """Zero-BM25 stopword/ghost FTS hits and weak single-channel tails are pruned and audited."""
+    from memlocket.core.vector import HashTestEmbedder
+
+    with MemLocket(tmp_path / "ghost_tail.db", embedder=HashTestEmbedder(dim=256)) as sdk:
+        sdk.create_vault("life/housing")
+        m_lease = sdk.add(
+            "The lease term is four years, and the signing appointment is on September 18 at 16:00.",
+            vault_id="life/housing",
+        )
+        m_guarantor = sdk.add(
+            "The guarantor packet will include the employer guarantee letter.",
+            vault_id="life/housing",
+        )
+        noise_1 = sdk.add(
+            "The electricity account can be transferred online with a meter photograph after move-out.",
+            vault_id="life/housing",
+        )
+        noise_2 = sdk.add(
+            "Moving-company quote comparison: blue truck includes two wardrobe boxes.",
+            vault_id="life/housing",
+        )
+        noise_3 = sdk.add(
+            "The letting agent inventory PDF includes wall photographs; record the bedroom scuff.",
+            vault_id="life/housing",
+        )
+
+        pack = sdk.pack(
+            "What are the final signing date and term, and which guarantor document was chosen?",
+            vault_id="life/housing",
+        )
+        selected_ids = {item.memory_id for item in pack.l1_items}
+        assert {m_lease.memory_id, m_guarantor.memory_id}.issubset(selected_ids)
+        assert len(selected_ids) == 2
+        excluded_map = {tr.memory_id: tr.reason for tr in pack.report.excluded}
+        pruned_noise = [nid for nid in (noise_1.memory_id, noise_2.memory_id, noise_3.memory_id) if excluded_map.get(nid) == "LOW_RELEVANCE"]
+        assert len(pruned_noise) >= 2
+        for nid in (noise_1.memory_id, noise_2.memory_id, noise_3.memory_id):
+            assert nid not in selected_ids
+            assert excluded_map.get(nid) in (None, "LOW_RELEVANCE")
+
+
 
 
 

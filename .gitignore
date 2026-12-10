@@ -18,3 +18,5 @@ tmptpr*/
 *.bak-*
 benchmarks/results/prev-*/
 benchmarks/results/live_run_*.log
+benchmarks/results/live_diag.json
+benchmarks/results/smoke_*/

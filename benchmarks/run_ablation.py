@@ -25,6 +25,7 @@ from benchmarks.memguard_bench.evaluator import (
     BlindRubricJudge,
     CaseEvalResult,
     MockLLM,
+    build_live_diagnostics,
     build_scoreboard,
     evaluate_cases,
 )
@@ -296,6 +297,10 @@ def run_ablation(
     markdown_path.write_text(render_markdown(board), encoding="utf-8")
     board["output_json"] = str(json_path)
     board["output_markdown"] = str(markdown_path)
+    if mode == "live":
+        diag_path = output / "live_diag.json"
+        _write_json(diag_path, build_live_diagnostics(results, selected_cases, live_judging))
+        board["output_diag"] = str(diag_path)
     return board
 
 

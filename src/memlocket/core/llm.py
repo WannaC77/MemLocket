@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import random
 import re
+import ssl
 import time
 import uuid
 import urllib.error
@@ -144,7 +146,7 @@ class OpenAICompatLLM:
                     self.extra_headers = {str(k): str(v) for k, v in parsed_headers.items()}
             except (TypeError, ValueError, json.JSONDecodeError):
                 self.extra_headers = {}
-        self.extra_headers.setdefault("User-Agent", "MemLocket/0.2.2")
+        self.extra_headers.setdefault("User-Agent", "MemLocket/0.2.3")
         if "opencode.ai" in self.config.base_url.lower() and "x-opencode-session" not in self.extra_headers:
             self.extra_headers["x-opencode-session"] = (
                 os.environ.get("MEMLOCKET_LLM_SESSION_ID") or f"memlocket-{uuid.uuid4().hex[:16]}"
@@ -171,7 +173,7 @@ class OpenAICompatLLM:
         max_tokens: int | None = None,
         _length_retry: int = 0,
     ) -> tuple[Any, dict[str, Any]]:
-        """Invoke chat completions with up to two transient-error retries."""
+        """Invoke chat completions with up to four transient-error retries."""
         if not self.config.api_key:
             raise RuntimeError(
                 "Missing API key: set MEMLOCKET_LLM_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY"
@@ -201,29 +203,37 @@ class OpenAICompatLLM:
 
         raw: dict[str, Any] | None = None
         last_error: Exception | None = None
-        for attempt in range(3):
+        max_transient_retries = 4
+        for attempt in range(max_transient_retries + 1):
             try:
                 raw = self._request_once(request)
                 break
             except urllib.error.HTTPError as exc:
                 last_error = exc
-                if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= 2:
+                if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= max_transient_retries:
                     detail = ""
                     try:
                         detail = exc.read().decode("utf-8", errors="replace")[:300]
                     except Exception:
                         pass
                     raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
-                if attempt < 2:
-                    try:
-                        exc.close()
-                    except Exception:
-                        pass
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ssl.SSLError,
+                http.client.RemoteDisconnected,
+                http.client.HTTPException,
+                ConnectionResetError,
+                OSError,
+            ) as exc:
                 last_error = exc
-                if attempt >= 2:
+                if attempt >= max_transient_retries:
                     raise RuntimeError(f"LLM request failed: {exc}") from exc
-            time.sleep(min(2.0, 0.5 * (2**attempt)) + random.uniform(0.0, 0.1))
+            time.sleep(min(4.0, 0.5 * (2**attempt)) + random.uniform(0.0, 0.15))
 
         if raw is None:
             raise RuntimeError(f"LLM request failed: {last_error}")

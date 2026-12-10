@@ -405,3 +405,100 @@ def test_oss_packaging_docs_and_ci_hygiene() -> None:
     with pytest.raises(SystemExit) as exc_info:
         cli_main(["--help"])
     assert exc_info.value.code == 0
+
+
+def test_wp0_ssl_transient_retry_and_deterministic_parallel_blind_judging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ssl
+
+    from benchmarks.memguard_bench.evaluator import CaseEvalResult, evaluate_thresholds, run_live_blind_judging
+    from memlocket.core.llm import LLMConfig, OpenAICompatLLM
+
+    # 1. Transient SSL error 3 times, succeeds on 4th attempt.
+    client = OpenAICompatLLM(LLMConfig(api_key="test-key", base_url="https://example.invalid/v1"))
+    attempts = {"n": 0}
+
+    def fake_request_once(_req: Any) -> dict[str, Any]:
+        attempts["n"] += 1
+        if attempts["n"] <= 3:
+            raise ssl.SSLError("EOF occurred in violation of protocol")
+        return {
+            "model": "mock-model",
+            "choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        }
+
+    monkeypatch.setattr(client, "_request_once", fake_request_once)
+    monkeypatch.setattr("memlocket.core.llm.time.sleep", lambda _s: None)
+    parsed, meta = client.chat_json("sys", "usr")
+    assert parsed == {"ok": True}
+    assert attempts["n"] == 4
+    assert meta["model"] == "mock-model"
+
+    # 2. Parallel run_live_blind_judging matches serial candidate_order 100%.
+    e2e_cases = [c for c in load_memguard_bench() if c.category == "e2e_multiturn_qa"][:5]
+
+    def _make_results(drop_last: bool = False) -> list[CaseEvalResult]:
+        rows: list[CaseEvalResult] = []
+        for idx, case in enumerate(e2e_cases):
+            rows.append(
+                CaseEvalResult(
+                    case_id=case.case_id,
+                    category=case.category,
+                    system="memlocket_hybrid",
+                    passed=True,
+                    metrics={"answer": f"Hybrid answer {idx}", "qa_judge_mode": "live_llm_blind_rubric"},
+                )
+            )
+            flat_metrics: dict[str, Any] = {"qa_judge_mode": "live_llm_blind_rubric"}
+            if not (drop_last and idx == len(e2e_cases) - 1):
+                flat_metrics["answer"] = f"Flat answer {idx}"
+            rows.append(
+                CaseEvalResult(
+                    case_id=case.case_id,
+                    category=case.category,
+                    system="flat_rag",
+                    passed=True,
+                    metrics=flat_metrics,
+                )
+            )
+        return rows
+
+    monkeypatch.setenv("MEMLOCKET_BENCH_MAX_WORKERS", "1")
+    serial = run_live_blind_judging(_make_results(), e2e_cases, judge_llm=MockLiveLLM("A"), seed=42)
+    monkeypatch.setenv("MEMLOCKET_BENCH_MAX_WORKERS", "4")
+    parallel = run_live_blind_judging(_make_results(), e2e_cases, judge_llm=MockLiveLLM("A"), seed=42)
+
+    assert serial["expected_e2e_cases"] == 5
+    assert serial["cases_judged"] == 5
+    assert serial["missing_case_ids"] == []
+    assert [p["candidate_order"] for p in parallel["pairs"]] == [p["candidate_order"] for p in serial["pairs"]]
+    assert [p["winner"] for p in parallel["pairs"]] == [p["winner"] for p in serial["pairs"]]
+
+    # 3. Dropped judge case must fail live_judging_complete gate.
+    dropped = run_live_blind_judging(_make_results(drop_last=True), e2e_cases, judge_llm=MockLiveLLM("A"), seed=42)
+    assert dropped["cases_judged"] == 4
+    assert dropped["missing_case_ids"] == [e2e_cases[-1].case_id]
+    gate = evaluate_thresholds({}, mode="live", results=[], live_judging=dropped, qa_judge_mode="live_llm_blind_rubric")
+    assert gate["gates"]["live_judging_complete"]["passed"] is False
+    assert gate["passed"] is False
+
+    # 4. run_ablation(mode='live') writes live_diag.json without leaking _active_memories into scoreboard.
+    board = run_ablation(
+        mode="live",
+        output_dir=tmp_path,
+        categories="anti_noise_hard_forget,e2e_multiturn_qa",
+        limit=1,
+        seed=7,
+        llm=MockLiveLLM("A"),
+        judge_llm=MockLiveLLM("A"),
+        verify_thresholds=False,
+    )
+    diag_path = tmp_path / "live_diag.json"
+    assert diag_path.is_file()
+    diag = json.loads(diag_path.read_text(encoding="utf-8"))
+    assert diag["expected_e2e_cases"] == 1
+    assert diag["cases_judged"] == 1
+    assert len(diag["e2e_cases"]) == 1
+    assert "_active_memories" not in (tmp_path / "live_scoreboard.json").read_text(encoding="utf-8")

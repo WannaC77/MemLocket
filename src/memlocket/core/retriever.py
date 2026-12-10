@@ -39,13 +39,14 @@ FLOOR_SEMANTIC = 0.60
 FLOOR_EPISODIC = 0.30
 PROCEDURAL_REVIEW_DAYS = 90.0
 FTS_MIN_RELATIVE_BM25 = 0.30
-FTS_PRUNE_MIN_TOP_BM25 = 5.0
+FTS_PRUNE_MIN_TOP_BM25 = 2.0
 FTS_TWO_HIT_MIN_RELATIVE_BM25 = 0.10
 FTS_TWO_HIT_MIN_TOP_BM25 = 20.0
 VEC_ONLY_MIN_SIM = 0.14
 VEC_MIN_RELATIVE_SIM = 0.35
 VEC_PRUNE_MIN_TOP_SIM = 0.25
-L1_MIN_RELATIVE_SCORE = 0.42
+VEC_CORROBORATE_MIN_RELATIVE_SIM = 0.85
+L1_MIN_RELATIVE_SCORE = 0.55
 OVERSIZED_TRUNCATE_MIN_BUDGET = 80
 
 
@@ -223,9 +224,13 @@ class HybridRetriever:
             active_only=True,
             now_iso=now_iso,
         )
-        fts_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(fts_hits)}
-        fts_scores = {mid: float(score) for mid, score in fts_hits}
         top_fts_abs_bm25 = abs(fts_hits[0][1]) if fts_hits and fts_hits[0][1] < 0 else 0.0
+        if top_fts_abs_bm25 > 0.0:
+            effective_fts_hits = [(mid, score) for mid, score in fts_hits if float(score) < 0.0]
+        else:
+            effective_fts_hits = list(fts_hits)
+        fts_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(effective_fts_hits)}
+        fts_scores = {mid: float(score) for mid, score in effective_fts_hits}
 
         matched_eids = self.db.find_matching_entity_ids(query, allowed_vaults)
         ent_hits = self.db.entity_search(
@@ -306,19 +311,26 @@ class HybridRetriever:
             # and neither entity matching nor strong vector similarity corroborates it.
             # For 2-hit queries, require an extreme BM25 gap (<10% of >=20 top) so
             # genuine dual-fact queries are preserved while single-bigram noise drops.
+            strong_vec_corroboration = (
+                vec_sim >= VEC_ONLY_MIN_SIM
+                and (
+                    top_vec_sim < VEC_PRUNE_MIN_TOP_SIM
+                    or vec_sim >= VEC_CORROBORATE_MIN_RELATIVE_SIM * top_vec_sim
+                )
+            )
             if (
                 mid in fts_ranks
                 and mid not in ent_ranks
-                and vec_sim < VEC_ONLY_MIN_SIM
+                and not strong_vec_corroboration
             ):
                 item_abs_bm25 = abs(fts_scores.get(mid, 0.0))
                 weak_multi_hit = (
-                    len(fts_hits) >= 3
+                    len(effective_fts_hits) >= 3
                     and top_fts_abs_bm25 >= FTS_PRUNE_MIN_TOP_BM25
                     and item_abs_bm25 < FTS_MIN_RELATIVE_BM25 * top_fts_abs_bm25
                 )
                 weak_two_hit = (
-                    len(fts_hits) == 2
+                    len(effective_fts_hits) == 2
                     and top_fts_abs_bm25 >= FTS_TWO_HIT_MIN_TOP_BM25
                     and item_abs_bm25 < FTS_TWO_HIT_MIN_RELATIVE_BM25 * top_fts_abs_bm25
                 )

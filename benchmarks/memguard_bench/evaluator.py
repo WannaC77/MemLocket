@@ -229,6 +229,9 @@ class BlindRubricJudge:
         candidates: dict[str, str] | tuple[tuple[str, str], tuple[str, str]],
         *,
         case_id: str = "",
+        swap: bool | None = None,
+        llm_override: Any | None = None,
+        track_usage: bool = True,
     ) -> BlindJudgement:
         if isinstance(candidates, dict):
             items = list(candidates.items())
@@ -237,16 +240,20 @@ class BlindRubricJudge:
         if len(items) != 2:
             raise ValueError("blind judging requires exactly two candidates")
         (name_a, answer_a), (name_b, answer_b) = items
-        if self.rng.random() < 0.5:
+        do_swap = (self.rng.random() < 0.5) if swap is None else bool(swap)
+        if do_swap:
             name_a, name_b, answer_a, answer_b = name_b, name_a, answer_b, answer_a
         prompt = self.build_prompt(question, rubric, answer_a, answer_b)
-        self.last_prompt = prompt
-        raw, meta = self.llm.chat_json(self.system_prompt, prompt, max_tokens=LIVE_JUDGE_MAX_TOKENS)
+        if track_usage:
+            self.last_prompt = prompt
+        active_llm = llm_override if llm_override is not None else self.llm
+        raw, meta = active_llm.chat_json(self.system_prompt, prompt, max_tokens=LIVE_JUDGE_MAX_TOKENS)
         data = _json_object(raw)
         prompt_tokens, completion_tokens, calls = _usage(meta)
-        self.prompt_tokens += prompt_tokens
-        self.completion_tokens += completion_tokens
-        self.llm_calls += calls
+        if track_usage:
+            self.prompt_tokens += prompt_tokens
+            self.completion_tokens += completion_tokens
+            self.llm_calls += calls
         raw_winner = str(data.get("winner", "tie")).strip().upper()
         if raw_winner not in {"A", "B", "TIE"}:
             raise ValueError(f"invalid blind-judge winner: {raw_winner!r}")
@@ -372,12 +379,35 @@ def evaluate_case(
                 }
                 # LLM ingestion ledger (mostly relevant in live mode)
                 ingest_prompt = ingest_completion = ingest_calls = 0
-                for ingest_result in getattr(system, "ingest_results", []):
+                ingest_ops_diag: list[dict[str, Any]] = []
+                for turn_idx, ingest_result in enumerate(getattr(system, "ingest_results", [])):
                     meta = getattr(ingest_result, "llm_meta", {}) or {}
                     p, c, n = _usage(meta)
                     ingest_prompt += p
                     ingest_completion += c
                     ingest_calls += n
+                    if mode == "live" and case.category in {"e2e_multiturn_qa", "anti_noise_hard_forget"}:
+                        ops_summary = []
+                        for op in getattr(ingest_result, "operations", []) or []:
+                            action = getattr(op, "action", None)
+                            ops_summary.append(
+                                {
+                                    "action": action.value if hasattr(action, "value") else str(action),
+                                    "content": getattr(op, "content", ""),
+                                    "reason": getattr(op, "reason", ""),
+                                }
+                            )
+                        ingest_ops_diag.append(
+                            {
+                                "turn_index": turn_idx,
+                                "prefilter_action": getattr(ingest_result, "prefilter_action", ""),
+                                "status": getattr(ingest_result, "status", ""),
+                                "operations": ops_summary,
+                            }
+                        )
+                if mode == "live" and case.category in {"e2e_multiturn_qa", "anti_noise_hard_forget"}:
+                    metrics["_active_memories"] = list(active_texts)
+                    metrics["_ingest_ops"] = ingest_ops_diag
                 metrics.update(
                     {
                         "ingest_prompt_tokens": ingest_prompt,
@@ -605,7 +635,7 @@ def _answer_with_llm(llm: Any, case: BenchCase, context: str) -> tuple[str, dict
             "You are MemLocket's grounded answer gatekeeper. Answer the user question using ONLY "
             "the current active facts explicitly stated in the supplied memory context. "
             "Include every concrete detail relevant to the question (dates, times, durations, counts, "
-            "materials, constraints, and requirements) without omission. "
+            "reasons, materials, constraints, and requirements) without omission. "
             "NEVER invent or infer unstated details, and NEVER mention, quote, or compare against "
             "superseded, obsolete, or cancelled earlier plans. "
             "Return one strict JSON object with a single 'answer' string field."
@@ -753,25 +783,66 @@ def run_live_blind_judging(
         raise ValueError("live blind judging requires judge_llm")
     judge = BlindRubricJudge(judge_llm, seed=seed)
     by_case_and_system = {(result.case_id, result.system): result for result in results}
-    case_by_id = {case.case_id: case for case in cases}
-    wins = losses = ties = hallucinated = judged = 0
-    pair_records: list[dict[str, Any]] = []
-    for case in cases:
-        if case.category != "e2e_multiturn_qa" or case.rubric is None:
-            continue
+    e2e_cases = [case for case in cases if case.category == "e2e_multiturn_qa" and case.rubric is not None]
+    expected_e2e_cases = len(e2e_cases)
+    missing_case_ids: list[str] = []
+    judge_errors: dict[str, str] = {}
+
+    # Pre-generate deterministic swap booleans on the main thread so parallel
+    # execution yields the exact same candidate_order as serial execution.
+    scheduled: list[tuple[BenchCase, CaseEvalResult, CaseEvalResult, bool]] = []
+    for case in e2e_cases:
         hybrid = by_case_and_system.get((case.case_id, "memlocket_hybrid"))
         flat = by_case_and_system.get((case.case_id, "flat_rag"))
         if hybrid is None or flat is None or not hybrid.metrics.get("answer") or not flat.metrics.get("answer"):
+            missing_case_ids.append(case.case_id)
             continue
-        judgement = judge.judge_pair(
-            case.query,
-            case.rubric,
-            {
-                "memlocket_hybrid": str(hybrid.metrics.get("answer", "")),
-                "flat_rag": str(flat.metrics.get("answer", "")),
-            },
-            case_id=case.case_id,
+        swap = judge.rng.random() < 0.5
+        scheduled.append((case, hybrid, flat, swap))
+
+    def _run_one(item: tuple[BenchCase, CaseEvalResult, CaseEvalResult, bool]) -> tuple[BenchCase, CaseEvalResult, CaseEvalResult, BlindJudgement | None, str]:
+        case, hybrid, flat, swap = item
+        assert case.rubric is not None
+        worker_llm = (
+            judge_llm.with_session(f"memlocket-judge-{case.case_id}-{uuid.uuid4().hex[:8]}")
+            if hasattr(judge_llm, "with_session")
+            else judge_llm
         )
+        try:
+            verdict = judge.judge_pair(
+                case.query,
+                case.rubric,
+                {
+                    "memlocket_hybrid": str(hybrid.metrics.get("answer", "")),
+                    "flat_rag": str(flat.metrics.get("answer", "")),
+                },
+                case_id=case.case_id,
+                swap=swap,
+                llm_override=worker_llm,
+                track_usage=False,
+            )
+            return case, hybrid, flat, verdict, ""
+        except Exception as exc:
+            return case, hybrid, flat, None, f"{type(exc).__name__}: {exc}"
+
+    max_workers = int(os.environ.get("MEMLOCKET_BENCH_MAX_WORKERS", "1") or "1")
+    if max_workers > 1 and len(scheduled) > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            outcomes = list(pool.map(_run_one, scheduled))
+    else:
+        outcomes = [_run_one(item) for item in scheduled]
+
+    wins = losses = ties = hallucinated = judged = 0
+    pair_records: list[dict[str, Any]] = []
+    for case, hybrid, flat, judgement, error_msg in outcomes:
+        if judgement is None:
+            missing_case_ids.append(case.case_id)
+            judge_errors[case.case_id] = error_msg
+            continue
+        judge.prompt_tokens += judgement.prompt_tokens
+        judge.completion_tokens += judgement.completion_tokens
+        judge.llm_calls += judgement.llm_calls
+        judge.last_prompt = judgement.prompt
         judged += 1
         if judgement.winner == "memlocket_hybrid":
             wins += 1
@@ -810,7 +881,10 @@ def run_live_blind_judging(
         )
     return {
         "qa_judge_mode": "live_llm_blind_rubric",
+        "expected_e2e_cases": expected_e2e_cases,
         "cases_judged": judged,
+        "missing_case_ids": missing_case_ids,
+        "judge_errors": judge_errors,
         "wins": wins,
         "losses": losses,
         "ties": ties,
@@ -903,8 +977,20 @@ def evaluate_thresholds(
         add("no_fake_live_win_rate", None, "absent", "forbidden offline metric", no_live_win, "Offline scoreboard must not fabricate a live LLM win rate.")
     else:
         live = live_judging or {}
+        expected_e2e = int(live.get("expected_e2e_cases", 0) or 0)
+        cases_judged = int(live.get("cases_judged", 0) or 0)
+        missing_ids = list(live.get("missing_case_ids") or [])
         win_rate = float(live.get("win_rate", 0.0))
         hallucination = float(live.get("hallucination_rate", 1.0))
+        judging_complete = (cases_judged == expected_e2e and not missing_ids) if expected_e2e > 0 else (not missing_ids)
+        add(
+            "live_judging_complete",
+            f"{cases_judged}/{expected_e2e}",
+            "==",
+            f"{expected_e2e}/{expected_e2e}",
+            judging_complete,
+            "Every live E2E case must be judged with zero silently dropped cases.",
+        )
         add("live_win_rate", win_rate, ">=", 0.75, win_rate >= 0.75, "Live blind rubric win rate against flat RAG must be >=75%.")
         add("live_hallucination", hallucination, "<=", 0.04, hallucination <= 0.04, "Live memory hallucination rate must be <=4%.")
     return {
@@ -984,6 +1070,85 @@ def build_scoreboard(
     }
 
 
+def build_live_diagnostics(
+    results: list[CaseEvalResult],
+    cases: list[BenchCase],
+    live_judging: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build detailed per-case live diagnostics for local debugging (not committed)."""
+    by_case_and_system = {(result.case_id, result.system): result for result in results}
+    judge_by_case = {
+        str(pair.get("case_id")): pair
+        for pair in ((live_judging or {}).get("pairs") or [])
+    }
+    noise_diag: list[dict[str, Any]] = []
+    e2e_diag: list[dict[str, Any]] = []
+    for case in cases:
+        if case.category == "anti_noise_hard_forget" and case.expected.check == "noise":
+            hybrid = by_case_and_system.get((case.case_id, "memlocket_hybrid"))
+            if hybrid is None:
+                continue
+            noise_diag.append(
+                {
+                    "case_id": case.case_id,
+                    "subcategory": case.subcategory,
+                    "passed": hybrid.passed,
+                    "prefilter_action": hybrid.metrics.get("prefilter_action", ""),
+                    "noise_false_write": hybrid.metrics.get("noise_false_write"),
+                    "active_memories": hybrid.metrics.get("_active_memories", []),
+                    "ingest_ops": hybrid.metrics.get("_ingest_ops", []),
+                    "error": hybrid.error,
+                }
+            )
+        elif case.category == "e2e_multiturn_qa":
+            hybrid = by_case_and_system.get((case.case_id, "memlocket_hybrid"))
+            flat = by_case_and_system.get((case.case_id, "flat_rag"))
+            full = by_case_and_system.get((case.case_id, "full_context"))
+            pair = judge_by_case.get(case.case_id)
+            e2e_diag.append(
+                {
+                    "case_id": case.case_id,
+                    "query": case.query,
+                    "rubric": case.rubric.model_dump(mode="json") if case.rubric else None,
+                    "full_context_tokens": full.tokens_est if full else 0,
+                    "memlocket_hybrid": (
+                        {
+                            "passed": hybrid.passed,
+                            "tokens_est": hybrid.tokens_est,
+                            "context_recall": hybrid.metrics.get("context_recall"),
+                            "context_pollution": hybrid.metrics.get("context_pollution"),
+                            "active_memories_count": len(hybrid.metrics.get("_active_memories", [])),
+                            "active_memories": hybrid.metrics.get("_active_memories", []),
+                            "ingest_ops": hybrid.metrics.get("_ingest_ops", []),
+                            "selected_context": hybrid.metrics.get("_context", ""),
+                            "answer": hybrid.metrics.get("answer", ""),
+                            "error": hybrid.error,
+                        }
+                        if hybrid
+                        else None
+                    ),
+                    "flat_rag": (
+                        {
+                            "tokens_est": flat.tokens_est,
+                            "answer": flat.metrics.get("answer", ""),
+                            "error": flat.error,
+                        }
+                        if flat
+                        else None
+                    ),
+                    "judge": pair,
+                }
+            )
+    return {
+        "expected_e2e_cases": (live_judging or {}).get("expected_e2e_cases", len(e2e_diag)),
+        "cases_judged": (live_judging or {}).get("cases_judged", 0),
+        "missing_case_ids": (live_judging or {}).get("missing_case_ids", []),
+        "judge_errors": (live_judging or {}).get("judge_errors", {}),
+        "noise_cases": noise_diag,
+        "e2e_cases": e2e_diag,
+    }
+
+
 def evaluate_cases(
     cases: list[BenchCase],
     *,
@@ -1008,8 +1173,15 @@ def evaluate_cases(
         selected_cases.extend(members)
     results: list[CaseEvalResult] = []
     max_workers = int(os.environ.get("MEMLOCKET_BENCH_MAX_WORKERS", "1") or "1")
+    total_pairs = len(selected_cases) * len(selected_systems)
+    if mode == "live":
+        print(
+            f"[live] evaluating {len(selected_cases)} cases x {len(selected_systems)} systems = {total_pairs} runs (workers={max_workers})",
+            flush=True,
+        )
     if mode == "live" and max_workers > 1:
         pairs = [(case, system_name) for case in selected_cases for system_name in selected_systems]
+        done_count = 0
 
         def _evaluate_pair(pair: tuple[BenchCase, str]) -> CaseEvalResult:
             case, system_name = pair
@@ -1023,16 +1195,39 @@ def evaluate_cases(
             )
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            results = list(pool.map(_evaluate_pair, pairs))
+            for res in pool.map(_evaluate_pair, pairs):
+                results.append(res)
+                done_count += 1
+                if done_count % 15 == 0 or done_count == total_pairs or res.error:
+                    status = f"ERR:{res.error[:60]}" if res.error else ("PASS" if res.passed else "FAIL")
+                    print(
+                        f"[live] {done_count}/{total_pairs} {res.case_id} ({res.system}) -> {status} tok={res.tokens_est}",
+                        flush=True,
+                    )
     else:
+        done_count = 0
         for case in selected_cases:
             for system_name in selected_systems:
-                results.append(
-                    evaluate_case(system_name, case, mode=mode, embedder=embedder, llm=llm, seed=seed)
-                )
+                res = evaluate_case(system_name, case, mode=mode, embedder=embedder, llm=llm, seed=seed)
+                results.append(res)
+                done_count += 1
+                if mode == "live" and (done_count % 15 == 0 or done_count == total_pairs or res.error):
+                    status = f"ERR:{res.error[:60]}" if res.error else ("PASS" if res.passed else "FAIL")
+                    print(
+                        f"[live] {done_count}/{total_pairs} {res.case_id} ({res.system}) -> {status} tok={res.tokens_est}",
+                        flush=True,
+                    )
     live_judging = None
     if mode == "live":
+        e2e_count = sum(1 for c in selected_cases if c.category == "e2e_multiturn_qa" and c.rubric is not None)
+        print(f"[live] blind judging {e2e_count} E2E cases (workers={max_workers})...", flush=True)
         live_judging = run_live_blind_judging(results, selected_cases, judge_llm=(judge_llm or llm), seed=seed)
+        print(
+            f"[live] blind judging done: {live_judging['cases_judged']}/{live_judging['expected_e2e_cases']} "
+            f"W={live_judging['wins']} L={live_judging['losses']} T={live_judging['ties']} "
+            f"halluc={live_judging['hallucination_rate']*100:.2f}%",
+            flush=True,
+        )
     return results, live_judging
 
 
@@ -1042,6 +1237,7 @@ __all__ = [
     "BlindRubricJudge",
     "CaseEvalResult",
     "MockLLM",
+    "build_live_diagnostics",
     "build_scoreboard",
     "contains_fact",
     "evaluate_case",
