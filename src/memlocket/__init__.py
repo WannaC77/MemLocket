@@ -22,7 +22,7 @@ from memlocket.core.models import (
     MemoryStatus,
     RouteDecision,
 )
-from memlocket.core.vector import OpenAICompatEmbedder
+from memlocket.core.vector import FastEmbedder, OpenAICompatEmbedder
 from memlocket.factory import open_sdk
 from memlocket.sdk import MemLocket
 
@@ -35,6 +35,7 @@ __all__ = [
     "PrivacyLevel",
     "MemoryStatus",
     "RouteDecision",
+    "FastEmbedder",
     "OpenAICompatEmbedder",
     "ContextPack",
     "ContextPackReport",
@@ -49,4 +50,4 @@ __all__ = [
     "gather_conflict_candidates",
     "prefilter_turn",
 ]
-__version__ = "0.2.4"
+__version__ = "0.2.5"

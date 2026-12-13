@@ -12,7 +12,7 @@ MemLocket 是一个轻量嵌入式记忆引擎，面向 Coding Agent、桌面 LL
 - **单文件 SQLite WAL 正本** —— 记忆、实体、关联、FTS5 与审计日志统一归一化；无服务端、无 Docker 依赖。
 - **零 C 扩展中文 FTS5** —— 默认使用确定性 CJK Bigram 与英文/代码标识符分词；`jieba` 只是可选插件，不是硬依赖。
 - **Vault 隐私铁闸** —— 层级命名空间 `shared` / `work` / `life` / `work/<project>`；`sensitive` 仅在“精确且非 Mixed 的主 Vault”中可读。
-- **玻璃盒 `ContextPackReport`** —— 逐条解释 RRF 排名、物理衰减、Token 预算、Vault/隐私拦截、双时态替换、TTL 过期与 1 跳扩展。
+- **玻璃盒 `ContextPackReport`** —— 逐条解释 RRF 排名、物理衰减、Token 预算、Vault/隐私拦截、双时态替换、TTL 过期、1 跳扩展，以及向量降级或待重建时的 `degraded_reason` 透明审计字段。
 - **Fail-Open 通用适配层** —— Local Proxy、Lifecycle Hooks、MCP、Python SDK 与 REST 在记忆引擎异常时保持上游 Agent 可用。
 - **两阶段受控写入** —— 本地快筛、有界冲突召回、严格 Pydantic 计划校验，以及针对置顶规则、TTL、置信度与隐私混并的代码级闸门。
 
@@ -86,6 +86,8 @@ python -m venv .venv
 # source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[all]"
+# 可选零 API Key 本地 CPU ONNX 语义嵌入（fastembed，独立可选组，不进默认 [all]）：
+# python -m pip install -e ".[local-vec]"
 ```
 
 ### 1. Python SDK
@@ -106,6 +108,8 @@ with MemLocket() as ml:  # 默认：~/.memlocket/memlocket.db
         vault_id="work/demo",
     )
     pack = ml.pack("中文二字词怎么检索？", vault_id="work/demo")
+    # 可选：按当前查询相关性动态筛选 L0 置顶规则（未命中规则写入 L0_NOT_RELEVANT 审计）
+    # pack = ml.pack("中文二字词怎么检索？", vault_id="work/demo", l0_mode="relevant")
     print(pack.rendered_context)
     print(pack.report.model_dump_json(indent=2))
 ```
@@ -140,7 +144,7 @@ with MemLocket() as ml:  # 默认：~/.memlocket/memlocket.db
 
 ### 常用 CLI
 
-默认数据库为 `~/.memlocket/memlocket.db`，可用 `MEMLOCKET_DB` 或 `--db` 覆盖。设置 `MEMLOCKET_USE_JIEBA=1` 可启用可选 jieba 分词；仅当显式配置 `MEMLOCKET_EMBED_MODEL` 时才启用向量嵌入，离线默认不发起网络请求。`memlocket ...` 与 `python -m memlocket ...` 均可使用。
+默认数据库为 `~/.memlocket/memlocket.db`，可用 `MEMLOCKET_DB` 或 `--db` 覆盖。设置 `MEMLOCKET_USE_JIEBA=1` 可启用可选 jieba 分词；向量嵌入默认完全离线——可通过 `pip install -e ".[local-vec]"` 搭配 `MEMLOCKET_EMBED_BACKEND=fastembed` 启用零 API Key 本地 CPU ONNX 语义向量（默认模型 `BAAI/bge-small-zh-v1.5`，可选 `MEMLOCKET_EMBED_CACHE_DIR`），或配置 `MEMLOCKET_EMBED_MODEL` 接入 OpenAI 兼容接口；若向量初始化、模型切换或检索异常，引擎自动 Fail-Open 降级为 FTS5 并在 `ContextPackReport.degraded_reason` 记录原因。`memlocket ...` 与 `python -m memlocket ...` 均可使用。
 
 ```powershell
 memlocket init --vault work/demo

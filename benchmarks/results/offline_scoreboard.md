@@ -5,7 +5,7 @@
 - Dataset: 150 bilingual cases, SHA256 `c5e1d3a6658959b944fbb018d9beca9ef4541434c27c6f6a52c3a89cdff7cee6`
 - Seed: `42`; per-category limit: `None`
 - Runtime: Python `3.13.7` on `Windows-11-10.0.26100-SP0`
-- Generated: `2026-12-13T04:58:47.039317Z`
+- Generated: `2026-12-13T05:17:28.122361Z`
 - Gate: **PASS** (exit code `0`)
 
 ## Overall comparison
@@ -13,10 +13,10 @@
 | System | Cases | Passed | Pass rate | Avg tokens | P50 ms | P95 ms | Token saving vs Full Context |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline A · No Memory | 150 | 25 | 16.67% | 0.00 | 0.00 | 0.00 | 100.00% |
-| Baseline B · Flat RAG | 150 | 26 | 17.33% | 144.03 | 0.06 | 0.10 | 36.94% |
+| Baseline B · Flat RAG | 150 | 26 | 17.33% | 144.03 | 0.06 | 0.12 | 36.94% |
 | Baseline C · Full Context | 150 | 25 | 16.67% | 228.39 | 0.00 | 0.01 | 0.00% |
-| Baseline D-1 · MemLocket FTS5 | 150 | 150 | 100.00% | 46.65 | 0.87 | 1.47 | 79.58% |
-| Baseline D-2 · MemLocket Hybrid | 150 | 150 | 100.00% | 57.04 | 1.99 | 3.10 | 75.03% |
+| Baseline D-1 · MemLocket FTS5 | 150 | 150 | 100.00% | 46.65 | 0.97 | 2.05 | 79.58% |
+| Baseline D-2 · MemLocket Hybrid | 150 | 150 | 100.00% | 57.04 | 2.33 | 3.96 | 75.03% |
 
 ## Five-category detail
 

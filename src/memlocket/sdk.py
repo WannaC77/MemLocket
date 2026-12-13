@@ -39,12 +39,14 @@ class MemLocket:
         embedder: Embedder | None = None,
         use_jieba: bool = False,
         vector_index: VectorIndex | None = None,
+        embedder_init_error: str | None = None,
     ) -> None:
         resolved_path = default_db_path() if db_path is None else db_path
         self.db_path = Path(resolved_path).expanduser()
         self.tokenizer = BilingualTokenizer(use_jieba=use_jieba)
         self.db = MemoryDB(db_path=self.db_path, tokenizer=self.tokenizer)
         self.embedder = embedder
+        self.embedder_init_error = embedder_init_error
         if vector_index is not None:
             self.vector_index: VectorIndex | None = vector_index
         elif embedder is not None and str(resolved_path) != ":memory:":
@@ -62,6 +64,7 @@ class MemLocket:
             embedder=self.embedder,
             vector_index=self.vector_index,
             tokenizer=self.tokenizer,
+            embedder_init_error=self.embedder_init_error,
         )
         self.governance = GovernanceService(self)
 
@@ -402,10 +405,12 @@ class MemLocket:
         self.vector_index.clear()
         actives = self.db.iter_all_active_memories()
         if not actives:
+            self.vector_index.rebuild_required_reason = None
             return 0
         texts = [f"{m.content} {m.context_scope}".strip() for m in actives]
         vecs = self.embedder.embed(texts)
         self.vector_index.upsert_batch([m.memory_id for m in actives], vecs)
+        self.vector_index.rebuild_required_reason = None
         return len(actives)
 
     # ---- Read & Context Pack ----

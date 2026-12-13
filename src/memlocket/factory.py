@@ -20,11 +20,20 @@ def open_sdk(
         use_jieba = (os.environ.get("MEMLOCKET_USE_JIEBA") or "").strip().lower() in {
             "1", "true", "yes", "on"
         }
-    chosen_embedder = embedder if embedder is not None else build_embedder_from_env()
+    embedder_init_error: str | None = None
+    if embedder is not None:
+        chosen_embedder: Embedder | None = embedder
+    else:
+        try:
+            chosen_embedder = build_embedder_from_env()
+        except Exception as exc:
+            chosen_embedder = None
+            embedder_init_error = f"embedder_init_failed:{type(exc).__name__}: {str(exc)[:160]}"
     return MemLocket(
         default_db_path() if db_path is None else db_path,
         embedder=chosen_embedder,
         use_jieba=use_jieba,
+        embedder_init_error=embedder_init_error,
     )
 
 

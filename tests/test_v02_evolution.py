@@ -1798,6 +1798,150 @@ def test_v024_anisotropy_vector_denoising_l0_relevant_score_floor_and_multi_repl
         assert any(tr.reason == "SCORE_FLOOR" for tr in pack_floor.report.excluded)
 
 
+def test_v025_fastembedder_and_degraded_reason_glass_box_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v0.2.5 optional FastEmbedder plugin and glass-box degraded_reason auditing."""
+    import sys
+    import types
+    import numpy as np
+
+    from memlocket import FastEmbedder, open_sdk
+    from memlocket.core.vector import Embedder, HashTestEmbedder, build_embedder_from_env
+
+    # 1. Mocked fastembed.TextEmbedding: L2-normalized float32 vectors, fastembed: prefix, env factory.
+    init_calls: list[dict[str, Any]] = []
+
+    class FakeTextEmbedding:
+        def __init__(
+            self,
+            model_name: str,
+            cache_dir: str | None = None,
+            threads: int | None = None,
+        ) -> None:
+            init_calls.append(
+                {"model_name": model_name, "cache_dir": cache_dir, "threads": threads}
+            )
+            self._hasher = HashTestEmbedder(dim=32)
+
+        def embed(self, texts: list[str]):
+            raw = self._hasher.embed(texts) * 5.0  # intentionally unnormalized
+            for row in raw:
+                yield row.astype(np.float64)
+
+    fake_mod = types.ModuleType("fastembed")
+    fake_mod.TextEmbedding = FakeTextEmbedding  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastembed", fake_mod)
+
+    emb = build_embedder_from_env(
+        {
+            "MEMLOCKET_EMBED_BACKEND": "fastembed",
+            "MEMLOCKET_EMBED_CACHE_DIR": str(tmp_path / "cache"),
+            "MEMLOCKET_EMBED_THREADS": "2",
+        }
+    )
+    assert isinstance(emb, FastEmbedder)
+    assert emb.model_id == "fastembed:BAAI/bge-small-zh-v1.5"
+    assert emb.dim == 32
+    assert init_calls[-1] == {
+        "model_name": "BAAI/bge-small-zh-v1.5",
+        "cache_dir": str(tmp_path / "cache"),
+        "threads": 2,
+    }
+    vecs = emb.embed(["本地离线向量测试", "local offline vector test"])
+    assert vecs.dtype == np.float32
+    assert vecs.shape == (2, 32)
+    norms = np.linalg.norm(vecs, axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-5)
+    assert emb.embed([]).shape == (0, 32)
+
+    local_emb = build_embedder_from_env(
+        {"MEMLOCKET_EMBED_BACKEND": "local", "MEMLOCKET_EMBED_MODEL": "custom/bge-mini"}
+    )
+    assert isinstance(local_emb, FastEmbedder)
+    assert local_emb.model_id == "fastembed:custom/bge-mini"
+    assert build_embedder_from_env({"MEMLOCKET_EMBED_BACKEND": "none"}) is None
+    assert build_embedder_from_env({"MEMLOCKET_EMBED_BACKEND": "off"}) is None
+    assert build_embedder_from_env({}) is None
+
+    # 2. Missing fastembed raises actionable RuntimeError; open_sdk() fails open with degraded_reason.
+    monkeypatch.setitem(sys.modules, "fastembed", None)
+    with pytest.raises(RuntimeError, match=r"memlocket\[local-vec\]"):
+        FastEmbedder()
+
+    monkeypatch.setenv("MEMLOCKET_EMBED_BACKEND", "fastembed")
+    monkeypatch.delenv("MEMLOCKET_EMBED_MODEL", raising=False)
+    with open_sdk(tmp_path / "fail_open.db") as sdk:
+        assert sdk.embedder is None
+        assert sdk.embedder_init_error and "embedder_init_failed:RuntimeError" in sdk.embedder_init_error
+        sdk.add("Fallback FTS memory stays searchable.", vault_id="work")
+        pack = sdk.pack("Fallback FTS memory", vault_id="work")
+        assert pack.report.mode == "fts_only_degraded"
+        assert pack.report.degraded_reason is not None
+        assert "embedder_init_failed:RuntimeError" in pack.report.degraded_reason
+        assert "memlocket[local-vec]" in pack.report.degraded_reason
+        assert any("Fallback FTS memory" in item.content for item in pack.l1_items)
+    monkeypatch.delenv("MEMLOCKET_EMBED_BACKEND", raising=False)
+
+    # 3. Runtime exception during vector search records degraded_reason without silently swallowing it.
+    class FlakyQueryEmbedder(Embedder):
+        def __init__(self) -> None:
+            self._base = HashTestEmbedder(dim=32)
+            self.model_id = "flaky-test-32"
+            self.dim = 32
+            self.fail_now = False
+
+        def embed(self, texts: list[str]) -> np.ndarray:
+            if self.fail_now:
+                raise RuntimeError("simulated onnx runtime fault")
+            return self._base.embed(texts)
+
+    flaky = FlakyQueryEmbedder()
+    with MemLocket(tmp_path / "flaky.db", embedder=flaky) as sdk:
+        sdk.add("Vector search fault audit verification.", vault_id="work")
+        ok_pack = sdk.pack("Vector search fault audit", vault_id="work")
+        assert ok_pack.report.mode == "hybrid_rrf"
+        assert ok_pack.report.degraded_reason is None
+
+        flaky.fail_now = True
+        degraded_pack = sdk.pack("Vector search fault audit", vault_id="work")
+        assert degraded_pack.report.mode == "fts_only_degraded"
+        assert degraded_pack.report.degraded_reason is not None
+        assert degraded_pack.report.degraded_reason.startswith("vector_search_failed:RuntimeError:")
+        assert "simulated onnx runtime fault" in degraded_pack.report.degraded_reason
+
+    # 4. Model switch removes stale sidecars, surfaces vector_rebuild_required, and recovers after rebuild_vectors().
+    db_switch = tmp_path / "model_switch.db"
+    emb_a = HashTestEmbedder(dim=32)
+    with MemLocket(db_switch, embedder=emb_a) as sdk_a:
+        sdk_a.add("Model switch vector sidecar audit memory.", vault_id="work")
+        assert sdk_a.vector_index is not None and len(sdk_a.vector_index) == 1
+        assert Path(f"{db_switch}.vec.npy").exists()
+
+    class SecondModelEmbedder(HashTestEmbedder):
+        def __init__(self) -> None:
+            super().__init__(dim=32)
+            self.model_id = "fastembed:BAAI/bge-small-zh-v1.5"
+
+    emb_b = SecondModelEmbedder()
+    with MemLocket(db_switch, embedder=emb_b) as sdk_b:
+        assert not Path(f"{db_switch}.vec.npy").exists()
+        assert sdk_b.vector_index is not None and len(sdk_b.vector_index) == 0
+        before_rebuild = sdk_b.pack("Model switch vector sidecar", vault_id="work")
+        assert before_rebuild.report.mode == "fts_only_degraded"
+        assert before_rebuild.report.degraded_reason is not None
+        assert before_rebuild.report.degraded_reason.startswith(
+            "vector_rebuild_required:model_mismatch:hash-test-32->fastembed:BAAI/bge-small-zh-v1.5"
+        )
+
+        rebuilt = sdk_b.rebuild_vectors()
+        assert rebuilt == 1
+        after_rebuild = sdk_b.pack("Model switch vector sidecar", vault_id="work")
+        assert after_rebuild.report.mode == "hybrid_rrf"
+        assert after_rebuild.report.degraded_reason is None
+
+
+
 
 
 

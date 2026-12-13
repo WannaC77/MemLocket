@@ -90,11 +90,13 @@ class HybridRetriever:
         embedder: Embedder | None = None,
         vector_index: VectorIndex | None = None,
         tokenizer: BilingualTokenizer | None = None,
+        embedder_init_error: str | None = None,
     ) -> None:
         self.db = db
         self.embedder = embedder
         self.vector_index = vector_index
         self.tokenizer = tokenizer or db.tokenizer
+        self.embedder_init_error = embedder_init_error
 
     def pack(
         self,
@@ -177,6 +179,7 @@ class HybridRetriever:
         top_vec_excess = 0.0
         use_anisotropy_gate = False
         mode = "fts_only_degraded"
+        degraded_reason: str | None = None
         query_vector = None
         if self.embedder is not None and self.vector_index is not None and len(self.vector_index) > 0:
             try:
@@ -191,7 +194,7 @@ class HybridRetriever:
                     top_vec_excess = max(0.0, top_vec_sim - vec_baseline)
                     use_anisotropy_gate = True
                 mode = "hybrid_rrf"
-            except Exception:
+            except Exception as exc:
                 vec_ranks = {}
                 vec_scores = {}
                 top_vec_sim = 0.0
@@ -200,6 +203,13 @@ class HybridRetriever:
                 use_anisotropy_gate = False
                 query_vector = None
                 mode = "fts_only_degraded"
+                degraded_reason = f"vector_search_failed:{type(exc).__name__}: {str(exc)[:160]}"
+        elif self.embedder_init_error:
+            degraded_reason = self.embedder_init_error
+        elif self.vector_index is not None:
+            rebuild_reason = getattr(self.vector_index, "rebuild_required_reason", None)
+            if rebuild_reason:
+                degraded_reason = f"vector_rebuild_required:{rebuild_reason}"
 
         def _vec_signal_passes(mid: str) -> bool:
             sim = vec_scores.get(mid, 0.0)
@@ -578,6 +588,7 @@ class HybridRetriever:
         report = ContextPackReport(
             vault=route.primary_vault,
             mode=mode,
+            degraded_reason=degraded_reason,
             is_mixed=route.is_mixed,
             route_source=route.source,
             latency_ms=latency_ms,

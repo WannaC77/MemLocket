@@ -155,6 +155,7 @@ class ExcludedTrace(BaseModel):
 class ContextPackReport(BaseModel):
     vault: str
     mode: str  # hybrid_rrf / fts_only_degraded
+    degraded_reason: str | None = None
     is_mixed: bool = False
     route_source: str = "explicit"
     latency_ms: float = 0.0

@@ -12,7 +12,7 @@ MemLocket is a small embedded memory engine for coding agents, desktop LLM clien
 - **Single-file SQLite WAL source of truth** — normalized memories, entities, links, FTS5, and audit logs; no server or Docker dependency.
 - **Zero-C-extension Chinese FTS5** — deterministic CJK bigrams plus English/code-identifier tokens, with optional `jieba` as a plugin rather than a hard dependency.
 - **Vault Privacy Iron Gate** — hierarchical `shared` / `work` / `life` / `work/<project>` namespaces; `sensitive` content is readable only in an exact, non-mixed primary vault.
-- **Glass-box `ContextPackReport`** — row-level inclusion and exclusion reasons: RRF ranks, decay, token budgets, privacy/vault blocks, supersession, TTL expiry, and 1-hop expansion.
+- **Glass-box `ContextPackReport`** — row-level inclusion and exclusion reasons: RRF ranks, decay, token budgets, privacy/vault blocks, supersession, TTL expiry, 1-hop expansion, and `degraded_reason` whenever vector search degrades or requires rebuild.
 - **Fail-open universal adapters** — Local Proxy, Lifecycle Hooks, MCP, Python SDK, and REST keep the upstream agent usable when memory fails.
 - **Guarded two-stage ingestion** — local prefilter, bounded conflict recall, strict Pydantic plan validation, and code-level guards for pinned rules, TTL state, confidence, and privacy mixing.
 
@@ -86,6 +86,8 @@ python -m venv .venv
 # source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[all]"
+# Optional zero-API-key local CPU ONNX embeddings (fastembed, not in default [all]):
+# python -m pip install -e ".[local-vec]"
 ```
 
 ### 1. Python SDK
@@ -106,6 +108,8 @@ with MemLocket() as ml:  # default: ~/.memlocket/memlocket.db
         vault_id="work/demo",
     )
     pack = ml.pack("中文二字词怎么检索？", vault_id="work/demo")
+    # Optional: inject pinned L0 rules only when relevant to the current query
+    # pack = ml.pack("中文二字词怎么检索？", vault_id="work/demo", l0_mode="relevant")
     print(pack.rendered_context)
     print(pack.report.model_dump_json(indent=2))
 ```
@@ -140,7 +144,7 @@ Use the checked-in [Claude Code hooks example](examples/claude_code_hooks.json) 
 
 ### CLI quick reference
 
-The default database is `~/.memlocket/memlocket.db`; override it with `MEMLOCKET_DB` or `--db`. Setting `MEMLOCKET_USE_JIEBA=1` enables optional jieba tokenization. Embeddings stay offline unless `MEMLOCKET_EMBED_MODEL` is explicitly configured. Both `memlocket ...` and `python -m memlocket ...` are supported.
+The default database is `~/.memlocket/memlocket.db`; override it with `MEMLOCKET_DB` or `--db`. Setting `MEMLOCKET_USE_JIEBA=1` enables optional jieba tokenization. Embeddings stay offline by default: enable zero-API-key local CPU ONNX embeddings with `pip install -e ".[local-vec]"` and `MEMLOCKET_EMBED_BACKEND=fastembed` (default model `BAAI/bge-small-zh-v1.5`, optional `MEMLOCKET_EMBED_CACHE_DIR`), or configure an OpenAI-compatible endpoint via `MEMLOCKET_EMBED_MODEL`; if vector initialization or search fails, MemLocket fails open to FTS5 and records the cause in `ContextPackReport.degraded_reason`. Both `memlocket ...` and `python -m memlocket ...` are supported.
 
 ```powershell
 memlocket init --vault work/demo

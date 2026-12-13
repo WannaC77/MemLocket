@@ -21,6 +21,7 @@ import numpy as np
 from memlocket.core.tokenizer import BilingualTokenizer
 
 _DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
+_DEFAULT_FASTEMBED_MODEL = "BAAI/bge-small-zh-v1.5"
 _FILE_LOCK_TIMEOUT_SECONDS = 10.0
 
 
@@ -106,14 +107,87 @@ class EmbedderConfig:
         )
 
 
-def build_embedder_from_env(env: dict[str, str] | None = None) -> "OpenAICompatEmbedder | None":
-    """Build an embedder only when a model is explicitly configured.
+class FastEmbedder(Embedder):
+    """Optional local CPU ONNX embedder powered by fastembed (no API key)."""
 
-    Returning ``None`` when ``MEMLOCKET_EMBED_MODEL`` is absent is the offline
-    safety contract: importing or starting the CLI must never trigger network I/O.
+    def __init__(
+        self,
+        model_name: str = _DEFAULT_FASTEMBED_MODEL,
+        *,
+        cache_dir: str | None = None,
+        threads: int | None = None,
+    ) -> None:
+        cleaned_name = (model_name or _DEFAULT_FASTEMBED_MODEL).strip() or _DEFAULT_FASTEMBED_MODEL
+        try:
+            from fastembed import TextEmbedding
+        except ImportError as exc:
+            raise RuntimeError(
+                "fastembed is not installed; run: pip install 'memlocket[local-vec]'"
+            ) from exc
+        kwargs: dict[str, Any] = {"model_name": cleaned_name}
+        if cache_dir:
+            kwargs["cache_dir"] = cache_dir
+        if threads is not None:
+            kwargs["threads"] = threads
+        self._model = TextEmbedding(**kwargs)
+        self.model_name = cleaned_name
+        self.model_id = f"fastembed:{cleaned_name}"
+        self.cache_dir = cache_dir
+        self.threads = threads
+        self.dim = 0
+        probe = self.embed(["memlocket"])
+        if probe.ndim != 2 or probe.shape[1] <= 0:
+            raise RuntimeError(f"FastEmbedder returned an invalid probe shape: {probe.shape}")
+        self.dim = int(probe.shape[1])
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        rows = [np.asarray(vec, dtype=np.float32).reshape(-1) for vec in self._model.embed(texts)]
+        if len(rows) != len(texts):
+            raise RuntimeError(f"Expected {len(texts)} embeddings, received {len(rows)}")
+        mat = np.vstack(rows).astype(np.float32, copy=False)
+        if self.dim and mat.shape[1] != self.dim:
+            raise ValueError(f"Embedding dim mismatch: expected {self.dim}, got {mat.shape[1]}")
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return (mat / norms).astype(np.float32, copy=False)
+
+
+def build_embedder_from_env(env: dict[str, str] | None = None) -> "Embedder | None":
+    """Build an embedder only when explicitly configured.
+
+    Returning ``None`` when ``MEMLOCKET_EMBED_MODEL`` is absent for the default
+    OpenAI backend is the offline safety contract: importing or starting the CLI
+    must never trigger network I/O or local model downloads unexpectedly.
     """
-    config = EmbedderConfig.from_env(env)
-    return OpenAICompatEmbedder(config=config) if config.model else None
+    source = os.environ if env is None else env
+    backend = (source.get("MEMLOCKET_EMBED_BACKEND") or "openai").strip().lower()
+    if backend in {"none", "off"}:
+        return None
+    if backend in {"fastembed", "local"}:
+        model_name = (
+            source.get("MEMLOCKET_EMBED_MODEL") or _DEFAULT_FASTEMBED_MODEL
+        ).strip() or _DEFAULT_FASTEMBED_MODEL
+        cache_dir = (source.get("MEMLOCKET_EMBED_CACHE_DIR") or "").strip() or None
+        threads_raw = (source.get("MEMLOCKET_EMBED_THREADS") or "").strip()
+        threads: int | None = None
+        if threads_raw:
+            try:
+                parsed_threads = int(threads_raw)
+                if parsed_threads > 0:
+                    threads = parsed_threads
+            except ValueError:
+                threads = None
+        return FastEmbedder(
+            model_name=model_name,
+            cache_dir=cache_dir,
+            threads=threads,
+        )
+    if backend == "openai":
+        config = EmbedderConfig.from_env(env)
+        return OpenAICompatEmbedder(config=config) if config.model else None
+    raise ValueError(f"Unsupported MEMLOCKET_EMBED_BACKEND: {backend!r}")
 
 
 class OpenAICompatEmbedder(Embedder):
@@ -237,6 +311,8 @@ class OpenAICompatEmbedder(Embedder):
 class VectorIndex(ABC):
     """Abstract ID-only vector index;正文 always lives in SQLite."""
 
+    rebuild_required_reason: str | None = None
+
     @abstractmethod
     def upsert(self, memory_id: str, vector: np.ndarray) -> None:
         ...
@@ -289,6 +365,7 @@ class NumpyVectorIndex(VectorIndex):
         self._matrix: np.ndarray = np.zeros((0, dim), dtype=np.float16)
         self._lock = threading.RLock()
         self._loaded_signature: tuple[int, int, int, int] | None = None
+        self.rebuild_required_reason: str | None = None
         self._load()
 
     @contextmanager
@@ -384,13 +461,20 @@ class NumpyVectorIndex(VectorIndex):
             return
         try:
             meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            meta_model = str(meta.get("model_id") or "unknown")
             meta_dim = int(meta.get("dim", -1))
-            if meta.get("model_id") != self.model_id or (self.dim > 0 and meta_dim != self.dim):
+            if meta_model != self.model_id:
                 # Model changed: stale coordinates are not comparable. Remove
                 # them so a later rebuild starts from a clean, explicit state.
+                self.rebuild_required_reason = f"model_mismatch:{meta_model}->{self.model_id}"
+                self._remove_sidecars()
+                return
+            if self.dim > 0 and meta_dim != self.dim:
+                self.rebuild_required_reason = f"dim_mismatch:{meta_dim}->{self.dim}"
                 self._remove_sidecars()
                 return
             if meta_dim <= 0:
+                self.rebuild_required_reason = f"invalid_meta_dim:{meta_dim}"
                 self._remove_sidecars()
                 return
             if self.dim <= 0:
@@ -407,6 +491,7 @@ class NumpyVectorIndex(VectorIndex):
             self._id_to_row = {mid: idx for idx, mid in enumerate(ids)}
             self._matrix = loaded.astype(np.float16, copy=False)
             self._loaded_signature = self._signature()
+            self.rebuild_required_reason = None
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             self._reset_memory()
             self._loaded_signature = None
@@ -594,6 +679,7 @@ class NumpyVectorIndex(VectorIndex):
 __all__ = [
     "Embedder",
     "EmbedderConfig",
+    "FastEmbedder",
     "HashTestEmbedder",
     "NumpyVectorIndex",
     "OpenAICompatEmbedder",
