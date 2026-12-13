@@ -2052,6 +2052,68 @@ def test_v026_durability_code_gate_blocks_background_add_merge_and_guards_epheme
         assert res_legacy.operations[0].reason == "ADDED"
 
 
+def test_v027_prefilter_correction_precedence_cron_and_short_option_acks(
+    tmp_path: Path,
+) -> None:
+    """Verify v0.2.7 prefilter: durable correction overrides casual short-term words, cron triggers & 1-char option acks skip."""
+    # 1. Explicit durable correction overrides casual "今天/today" so it does not get forced into 24h TTL.
+    pf_corr_zh = prefilter_turn("今天排查完故障了，以后一律使用 PostgreSQL 16 作为主库。")
+    assert pf_corr_zh.action == "ingest"
+    assert pf_corr_zh.correction_hint is True
+    assert pf_corr_zh.short_term_hint is False
+    assert pf_corr_zh.default_ttl_hours is None
+
+    pf_corr_en = prefilter_turn("Today's benchmark confirmed it: from now on always use WAL mode.")
+    assert pf_corr_en.action == "ingest"
+    assert pf_corr_en.correction_hint is True
+    assert pf_corr_en.short_term_hint is False
+
+    # Pure short-term turn without durable correction still gets short_term_hint=True.
+    pf_short = prefilter_turn("今天临时加班，晚上八点再开会。")
+    assert pf_short.action == "ingest"
+    assert pf_short.short_term_hint is True
+    assert pf_short.default_ttl_hours == 24.0
+
+    # End-to-end: durable correction mentioning "今天" supersedes an existing durable rule instead of downgrading.
+    with MemLocket(tmp_path / "v027.db") as sdk:
+        old = sdk.add("Primary database is SQLite.", vault_id="work")
+        plan = PlanLLM(
+            {
+                "operations": [
+                    {
+                        "action": "UPDATE",
+                        "durability": "decision",
+                        "target_memory_id": old.memory_id,
+                        "content": "Primary database is PostgreSQL 16.",
+                        "confidence": 0.95,
+                    }
+                ]
+            }
+        )
+        res = sdk.ingest_turn("今天迁移完成了，以后一律改用 PostgreSQL 16。", vault_id="work", llm=plan)
+        assert res.executed_count == 1
+        assert res.operations[0].reason == "UPDATED"
+        assert sdk.db.get_memory(old.memory_id).status == MemoryStatus.DEPRECATED
+
+    # 2. Automated cron / scheduled-task envelopes skip Stage-2 LLM deterministically.
+    for trigger in (
+        "本次请求是由「每日例行检查」定时任务触发的，请生成今日简报。",
+        "[Scheduled Task] Run nightly backup health summary.",
+        "[Cron Trigger] Check pending alerts.",
+        "<SYSTEM_MESSAGE> Timer fired for background status check.",
+    ):
+        pf_cron = prefilter_turn(trigger)
+        assert pf_cron.action == "skip_noise"
+        assert pf_cron.reason == "automated_schedule_trigger"
+
+    # 3. Single-letter option picks and short pure acks skip noise without swallowing real facts.
+    for ack in ("A", "B", "c", "1", "不错", "挺好", "继续", "批准"):
+        pf_ack = prefilter_turn(ack)
+        assert pf_ack.action == "skip_noise", f"expected skip_noise for {ack!r}, got {pf_ack}"
+    assert prefilter_turn("选A，准备下单").action == "ingest"
+
+
+
 
 
 

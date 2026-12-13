@@ -146,7 +146,7 @@ class OpenAICompatLLM:
                     self.extra_headers = {str(k): str(v) for k, v in parsed_headers.items()}
             except (TypeError, ValueError, json.JSONDecodeError):
                 self.extra_headers = {}
-        self.extra_headers.setdefault("User-Agent", "MemLocket/0.2.6")
+        self.extra_headers.setdefault("User-Agent", "MemLocket/0.2.7")
         if "opencode.ai" in self.config.base_url.lower() and "x-opencode-session" not in self.extra_headers:
             self.extra_headers["x-opencode-session"] = (
                 os.environ.get("MEMLOCKET_LLM_SESSION_ID") or f"memlocket-{uuid.uuid4().hex[:16]}"

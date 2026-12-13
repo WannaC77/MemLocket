@@ -121,6 +121,15 @@ _NOISE_WORDS = {
     "不客气",
     "太好了",
     "那就这样",
+    "不错",
+    "很好",
+    "挺好",
+    "赞",
+    "棒",
+    "继续",
+    "开始吧",
+    "批准",
+    "确认",
     "ok",
     "okay",
     "thanks",
@@ -150,6 +159,15 @@ _SHORT_TERM_RULES: tuple[tuple[tuple[str, ...], float, str], ...] = (
     (("这周", "本周", "这几天", "this week"), 168.0, "short_term_this_week"),
 )
 
+_AUTOMATED_TRIGGER_RE = re.compile(
+    r"^\s*(?:"
+    r"本次请求是由.{1,80}定时任务"
+    r"|\[(?:scheduled\s+task|cron\s+trigger|system\s+reminder)\]"
+    r"|<system_message>"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def _strip_punctuation_and_space(text: str) -> str:
     chars: list[str] = []
@@ -165,6 +183,8 @@ def _strip_punctuation_and_space(text: str) -> str:
 def _is_noise_segment(text: str) -> bool:
     normalized = _strip_punctuation_and_space(text)
     if not normalized:
+        return True
+    if len(normalized) == 1 and normalized.isascii() and normalized.isalnum():
         return True
     if normalized in _NOISE_WORDS:
         return True
@@ -250,6 +270,13 @@ def prefilter_turn(user_text: str, assistant_text: str = "") -> PrefilterResult:
     "今天" or "别记" must not erase or shorten a long-term user fact.
     """
     raw_user_text = user_text or ""
+    if _AUTOMATED_TRIGGER_RE.match(raw_user_text):
+        return PrefilterResult(
+            action="skip_noise",
+            reason="automated_schedule_trigger",
+            correction_hint=False,
+        )
+
     correction_hint = _CORRECTION_RE.search(raw_user_text) is not None
     raw_assistant_text = assistant_text or ""
 
@@ -272,16 +299,19 @@ def prefilter_turn(user_text: str, assistant_text: str = "") -> PrefilterResult:
             correction_hint=correction_hint,
         )
 
-    lowered = raw_user_text.casefold()
-    for terms, ttl_hours, reason in _SHORT_TERM_RULES:
-        if any(term in lowered for term in terms):
-            return PrefilterResult(
-                action="ingest",
-                reason=reason,
-                short_term_hint=True,
-                default_ttl_hours=ttl_hours,
-                correction_hint=correction_hint,
-            )
+    # Explicit durable corrections ("以后一律/改用/always use/from now on") take
+    # precedence over casual mentions of "今天/这次/today" in the same sentence.
+    if not correction_hint:
+        lowered = raw_user_text.casefold()
+        for terms, ttl_hours, reason in _SHORT_TERM_RULES:
+            if any(term in lowered for term in terms):
+                return PrefilterResult(
+                    action="ingest",
+                    reason=reason,
+                    short_term_hint=True,
+                    default_ttl_hours=ttl_hours,
+                    correction_hint=correction_hint,
+                )
 
     return PrefilterResult(
         action="ingest",
