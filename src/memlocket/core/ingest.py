@@ -315,6 +315,7 @@ class IngestOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["ADD", "UPDATE", "MERGE", "IGNORE"]
+    durability: Literal["decision", "ephemeral", "background"] = "decision"
     target_memory_id: str | None = None
     content: str = ""
     memory_type: MemoryType = MemoryType.SEMANTIC
@@ -504,18 +505,24 @@ def gather_conflict_candidates(
 
 
 _SYSTEM_PROMPT = """你是 MemLocket 的记忆流入与归并把关器（Inflow & Consolidation Gatekeeper）。你必须只输出一个严格 JSON 对象，格式为：
-{"operations": [{"action": "ADD|UPDATE|MERGE|IGNORE", "target_memory_id": "...", "content": "...", "memory_type": "semantic|episodic|procedural", "privacy_level": "public|normal|sensitive", "context_scope": "...", "confidence": 0.0, "ttl_hours": null, "entities": [{"canonical_name": "...", "aliases": [], "entity_type": "other"}], "links": [{"target_memory_id": "...", "relation_type": "related_to", "strength": 0.8}], "reason": "..."}]}
+{"operations": [{"action": "ADD|UPDATE|MERGE|IGNORE", "durability": "decision|ephemeral|background", "target_memory_id": "...", "content": "...", "memory_type": "semantic|episodic|procedural", "privacy_level": "public|normal|sensitive", "context_scope": "...", "confidence": 0.0, "ttl_hours": null, "entities": [{"canonical_name": "...", "aliases": [], "entity_type": "other"}], "links": [{"target_memory_id": "...", "relation_type": "related_to", "strength": 0.8}], "reason": "..."}]}
 
-核心把关规则（必须严格遵守）：
-1. 【流入把关 · 严防噪音与一次性流水账】以下内容必须输出 IGNORE（content 留空），严禁强行 ADD：
-   - 纯代码报错堆栈、调试日志、礼貌寒暄、重复确认、无长期价值的临时闲聊；
-   - 随手附带的旁白背景材料、文件夹常规说明、公共设施/周边环境杂项（如停车场拥挤度、食堂/店铺营业时间、他人泛泛建议或与用户决策无关的补充观察）；
-   - 未确立长期规则或硬性约束的单次日常流水账（如单次饮食记录、单次行程流水、单次身体读数或一次性偶发事件）。
-2. 【处理把关 · UPDATE 原子替代，严禁旧正文残留】当用户的计划、方案、规则、偏好、饮食、行程或配置发生变更时，必须优先检查 existing_candidates，引用被替代旧条目的 target_memory_id 执行 UPDATE（不得另起炉灶 ADD 留下失效旧条）。UPDATE 是**整条原子替代**（而非拼接）：新记忆的 content **必须只依据本轮最新陈述编写**，**严禁把被替代旧条目中的任何旧子句、旧安排、旧附加条件残留/拼接进新 content**，也**严禁在 content 中提及、引用、对比或复述已作废的旧方案**（例如禁止写“不再使用旧方案X”“替代原计划Y”“instead of / replacing previous Z”）；旧版本全文已由数据库双时态自动保存，绝不可抄进新正文。
-3. 【高保真精炼压缩】每条记忆保持简洁（通常 1–2 句高密度陈述），但必须原样保留所有精确事实：具体日期/时间、数字/天数/频次、专有名词/地点/人员、药物/饮食/材料清单与硬性约束；既不得遗漏关键条件，也不得编造原文未提及的细节。
-4. 【克制归并 · 避免冗余膨胀】同一主题补充新细节时，优先对已有候选执行 MERGE（整合成一条干净完整、无重复的最新陈述），不要每轮对话都盲目 ADD；无新增有效信息时输出 IGNORE。
-5. 【实体与别名】为每条 ADD/UPDATE/MERGE 提取 1–3 个核心 entities（含简短自然口语 aliases），便于精准召回。
-6. 【安全边界】只可引用 existing_candidates 中真实出现的 target_memory_id；UPDATE/MERGE 必须提供 target_memory_id；临时状态必须设合理 ttl_hours，不得伪装成长期偏好；不要输出 Markdown、解释或 JSON 之外的任何字符；代码层仍会独立执行跨 Vault、置顶、短期 TTL、隐私混并等硬闸门。
+请严格按以下三步判定流执行：
+
+Step 1 · 耐久度分类（必填 durability）：
+- "decision"：用户明确确立或变更的个人决定、最终计划、硬性约束、长期偏好或核心配置。
+- "ephemeral"：明确带有时效性的临时状态（必须填写合理 ttl_hours，不得伪装成长期偏好或覆盖无 TTL 长期规则）。
+- "background"：与用户最终决定并列的周边背景常识、第三方常规流程、场馆/工具/采购/交通说明、他人泛泛建议、历史回顾、单次偶发流水账或纯报错堆栈/日志。凡属 "background" 必须标为 durability="background" 且 action="IGNORE"（content 留空），严禁 ADD，更严禁 MERGE 进任何决策条目。
+
+Step 2 · 原子动作判定：
+- 变更既有方案/计划/偏好/配置时，优先检查 existing_candidates，引用被替代旧条目的 target_memory_id 执行 UPDATE（不得另起炉灶 ADD 留下失效旧条）。UPDATE 是整条原子替代：新 content 必须只依据本轮最新陈述编写，严禁残留被替代旧条目的旧子句或旧附加条件，也严禁在 content 中提及、引用、对比或复述已作废的旧方案（旧版本已由数据库双时态自动保存）。
+- 仅为同一项用户决定补充核心决定要素时，对已有候选执行 MERGE（整合成一条干净完整、无重复的最新陈述），绝不把 "background" 细则并入决策条目。
+- 新确立的独立决定执行 ADD；无新增有效决定信息时输出 IGNORE。
+
+Step 3 · 事实保真、精炼与安全边界：
+- 完整保留决定本身的日期/时间/时长/地点/数量/理由/人员/材料清单与硬性约束，精炼为 1–2 句高密度陈述，不得编造原文未提及的细节。
+- 为每条 ADD/UPDATE/MERGE 提取 1–3 个核心 entities（含简短自然口语 aliases）以便精准召回。
+- 只可引用 existing_candidates 中真实出现的 target_memory_id；UPDATE/MERGE 必须提供 target_memory_id；严禁输出 Markdown、解释或 JSON 之外的任何字符；代码层会独立执行背景拦截、跨 Vault、置顶、短期 TTL 与隐私混并等硬闸门。
 """
 
 
@@ -974,7 +981,26 @@ class ConsolidationEngine:
         effective_ttl = operation.ttl_hours
         if effective_ttl is None and prefilter.short_term_hint:
             effective_ttl = prefilter.default_ttl_hours
-        short_term_attempt = operation.ttl_hours is not None or prefilter.short_term_hint
+        if operation.durability == "ephemeral" and effective_ttl is None:
+            effective_ttl = prefilter.default_ttl_hours or 24.0
+        short_term_attempt = (
+            operation.ttl_hours is not None
+            or prefilter.short_term_hint
+            or operation.durability == "ephemeral"
+        )
+
+        # Deterministic code-level durability gate: background notes must never be
+        # added or merged into active decision memories.
+        if operation.durability == "background" and action in {"ADD", "MERGE"}:
+            return (
+                OperationOutcome(
+                    index=index,
+                    action="IGNORE",
+                    status="ignored",
+                    reason="IGNORED_BACKGROUND_NOTE",
+                ),
+                False,
+            )
 
         # Validate destructive preconditions before creating any entity side effects.
         if action in {"UPDATE", "MERGE"}:

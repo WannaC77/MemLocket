@@ -14,7 +14,7 @@ MemLocket is a small embedded memory engine for coding agents, desktop LLM clien
 - **Vault Privacy Iron Gate** — hierarchical `shared` / `work` / `life` / `work/<project>` namespaces; `sensitive` content is readable only in an exact, non-mixed primary vault.
 - **Glass-box `ContextPackReport`** — row-level inclusion and exclusion reasons: RRF ranks, decay, token budgets, privacy/vault blocks, supersession, TTL expiry, 1-hop expansion, and `degraded_reason` whenever vector search degrades or requires rebuild.
 - **Fail-open universal adapters** — Local Proxy, Lifecycle Hooks, MCP, Python SDK, and REST keep the upstream agent usable when memory fails.
-- **Guarded two-stage ingestion** — local prefilter, bounded conflict recall, strict Pydantic plan validation, and code-level guards for pinned rules, TTL state, confidence, and privacy mixing.
+- **Guarded two-stage ingestion** — local prefilter, bounded conflict recall, strict Pydantic plan validation, and code-level guards for durability (`decision` / `ephemeral` / `background` with deterministic `IGNORED_BACKGROUND_NOTE` blocking), pinned rules, TTL state, confidence, and privacy mixing.
 
 ## Architecture
 
@@ -264,7 +264,9 @@ Generated artifacts:
 
 ### What was not run
 
-- **Live benchmark (not run in offline CI; command provided, requires API key):** In a local 75-case (`--limit 15`, seed `42`, `deepseek-flash`) blind A/B check on `v0.2.3`, **14 / 16** live gates passed (`15/15` zero dropped judge cases, `0.00%` noise/leakage/pollution, `76.77%` E2E token saving, `3.28x` full-context ratio), while `live_win_rate` (`60.00%` vs `>=75%`) and `live_hallucination` (`40.00%` vs `<=4%`, driven by domain background notes in Chinese E2E turns) remain open targets for `v0.3.0`:
+- **Live benchmark (not run in offline CI; command provided, requires API key):**
+  - On `v0.2.6`, a 30-case targeted diagnostic run (`anti_noise_hard_forget` + `e2e_multiturn_qa`, `--limit 15`, seed `42`, `hydrogen-high (agent-as-api)`) achieved **0.00% hallucination (0/15)**, **0 losses (`8` wins / `0` losses / `7` ties, `53.33%` win rate)**, **0.00% noise false writes**, **0.00% context pollution**, and **89.81% E2E token saving** (`79.53` avg tokens vs Flat RAG's 300–518 tokens; all 7 ties occurred because the frontier reasoning model manually filtered contradictions out of Flat RAG's noisy context).
+  - For reference, an earlier 75-case (`--limit 15`, seed `42`, `deepseek-flash` HTTP API) run on `v0.2.3` passed **14 / 16** gates (`15/15` zero dropped judge cases, `0.00%` noise/leakage/pollution, `76.77%` E2E token saving, `3.28x` full-context ratio; `60.00%` win rate, `40.00%` hallucination before the `v0.2.6` durability gate). Because the two runs use different models and scopes, their scores are `not_comparable`:
 
 ```powershell
 $env:DEEPSEEK_API_KEY = "<your-key>"

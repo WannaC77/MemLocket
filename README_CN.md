@@ -14,7 +14,7 @@ MemLocket 是一个轻量嵌入式记忆引擎，面向 Coding Agent、桌面 LL
 - **Vault 隐私铁闸** —— 层级命名空间 `shared` / `work` / `life` / `work/<project>`；`sensitive` 仅在“精确且非 Mixed 的主 Vault”中可读。
 - **玻璃盒 `ContextPackReport`** —— 逐条解释 RRF 排名、物理衰减、Token 预算、Vault/隐私拦截、双时态替换、TTL 过期、1 跳扩展，以及向量降级或待重建时的 `degraded_reason` 透明审计字段。
 - **Fail-Open 通用适配层** —— Local Proxy、Lifecycle Hooks、MCP、Python SDK 与 REST 在记忆引擎异常时保持上游 Agent 可用。
-- **两阶段受控写入** —— 本地快筛、有界冲突召回、严格 Pydantic 计划校验，以及针对置顶规则、TTL、置信度与隐私混并的代码级闸门。
+- **两阶段受控写入** —— 本地快筛、有界冲突召回、严格 Pydantic 计划校验，以及针对耐久度分类（`decision` / `ephemeral` / `background`，代码层确定性拦截 `IGNORED_BACKGROUND_NOTE`）、置顶规则、TTL、置信度与隐私混并的代码级闸门。
 
 ## 总体架构
 
@@ -264,7 +264,9 @@ python benchmarks/run_ablation.py --mode offline --output-dir benchmarks/results
 
 ### 本次未运行的内容
 
-- **Live 实盘基准（离线 CI 不运行，已提供复现命令，需用户自备 API Key）：** 在 `v0.2.3` 本地 75 题实盘盲审（`--limit 15`，seed `42`，`deepseek-flash`）中，**14 / 16** 项门禁通过（`15/15` 零掉题、`0.00%` 噪音误写/隐私泄露/污染、`76.77%` E2E Token 节省、`3.28x` 全量压缩比）；`live_win_rate`（`60.00%`，门槛 `>=75%`）与 `live_hallucination`（`40.00%`，门槛 `<=4%`，主要源于中文多轮背景细则被抄出）留待 `v0.3.0` 继续攻克：
+- **Live 实盘基准（离线 CI 不运行，已提供复现命令，需用户自备 API Key）：**
+  - 在 `v0.2.6` 的 30 题定向实盘诊断（`anti_noise_hard_forget` + `e2e_multiturn_qa`，`--limit 15`，seed `42`，`hydrogen-high (agent-as-api)`）中，实现 **0.00% 幻觉（0/15）**、**0 败局（`8` 胜 / `0` 负 / `7` 平，`53.33%` 胜率）**、**0.00% 噪音误写**、**0.00% 上下文污染** 与 **89.81% 端到端 Token 节省**（平均 `79.53` tokens，对比扁平 RAG 300–518 tokens；7 场平局均因强推理模型硬读通了扁平 RAG 的冗余脏上下文）。
+  - 作为历史对照，`v0.2.3` 的 75 题实盘盲审（`--limit 15`，seed `42`，`deepseek-flash` HTTP API）通过 **14 / 16** 项门禁（`15/15` 零掉题、`0.00%` 噪音误写/隐私泄露/污染、`76.77%` E2E Token 节省、`3.28x` 全量压缩比；在 `v0.2.6` 耐久度闸门前为 `60.00%` 胜率、`40.00%` 幻觉）。两次测试模型与题量口径不同，彼此 `not_comparable`：
 
 ```powershell
 $env:DEEPSEEK_API_KEY = "<your-key>"

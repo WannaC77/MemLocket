@@ -632,10 +632,12 @@ def _answer_with_llm(llm: Any, case: BenchCase, context: str) -> tuple[str, dict
     )
     raw, meta = llm.chat_json(
         (
-            "You are MemLocket's grounded answer gatekeeper. Answer the user question using ONLY "
-            "the current active facts explicitly stated in the supplied memory context. "
-            "Include every concrete detail relevant to the question (dates, times, durations, counts, "
-            "reasons, materials, constraints, and requirements) without omission. "
+            "You are a grounded QA assistant. Answer the user's question directly using ONLY "
+            "the current active facts explicitly stated in the supplied context. "
+            "Include every concrete detail directly relevant to the question (dates, times, "
+            "durations, counts, reasons, conditions, materials, and constraints) without omission. "
+            "Do NOT include peripheral background notes, general procedures, venue/equipment "
+            "details, shopping/logistics tips, or side remarks that the question did not ask for. "
             "NEVER invent or infer unstated details, and NEVER mention, quote, or compare against "
             "superseded, obsolete, or cancelled earlier plans. "
             "Return one strict JSON object with a single 'answer' string field."

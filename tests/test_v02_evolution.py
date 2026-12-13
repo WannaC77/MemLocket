@@ -1941,6 +1941,118 @@ def test_v025_fastembedder_and_degraded_reason_glass_box_audit(
         assert after_rebuild.report.degraded_reason is None
 
 
+def test_v026_durability_code_gate_blocks_background_add_merge_and_guards_ephemeral(
+    tmp_path: Path,
+) -> None:
+    """Verify v0.2.6 code-level durability gate blocks background ADD/MERGE and protects durable rules."""
+    with MemLocket(tmp_path / "wp21.db") as sdk:
+        decision = sdk.add(
+            "Final deployment uses PostgreSQL 16 with nightly backups at 02:00 UTC.",
+            vault_id="work",
+        )
+        initial_count = len(sdk.db.list_all_memories())
+        initial_entities = len(sdk.db.list_all_entities())
+
+        # 1. durability="background" ADD is deterministically blocked with 0 writes and 0 entities.
+        bg_add_plan = PlanLLM(
+            {
+                "operations": [
+                    {
+                        "action": "ADD",
+                        "durability": "background",
+                        "content": "The building lobby requires swiping an ID card after 19:00.",
+                        "entities": [{"canonical_name": "LobbyCard", "aliases": []}],
+                        "confidence": 0.95,
+                    }
+                ]
+            }
+        )
+        res_bg_add = sdk.ingest_turn(
+            "By the way, the building lobby requires swiping an ID card after 19:00.",
+            vault_id="work",
+            llm=bg_add_plan,
+        )
+        assert res_bg_add.executed_count == 0
+        assert res_bg_add.ignored_count == 1
+        assert res_bg_add.operations[0].action == "IGNORE"
+        assert res_bg_add.operations[0].reason == "IGNORED_BACKGROUND_NOTE"
+        assert len(sdk.db.list_all_memories()) == initial_count
+        assert len(sdk.db.list_all_entities()) == initial_entities
+
+        # 2. durability="background" MERGE into an active decision is blocked with 0 content pollution.
+        bg_merge_plan = PlanLLM(
+            {
+                "operations": [
+                    {
+                        "action": "MERGE",
+                        "durability": "background",
+                        "target_memory_id": decision.memory_id,
+                        "content": "Final deployment uses PostgreSQL 16; also the conference room projector is 16:9.",
+                        "confidence": 0.95,
+                    }
+                ]
+            }
+        )
+        res_bg_merge = sdk.ingest_turn(
+            "Also note the conference room projector is 16:9.",
+            vault_id="work",
+            llm=bg_merge_plan,
+        )
+        assert res_bg_merge.executed_count == 0
+        assert res_bg_merge.ignored_count == 1
+        assert res_bg_merge.operations[0].reason == "IGNORED_BACKGROUND_NOTE"
+        refreshed = sdk.db.get_memory(decision.memory_id)
+        assert refreshed is not None
+        assert refreshed.content == decision.content
+        assert len(sdk.db.list_all_memories()) == initial_count
+
+        # 3. durability="ephemeral" without ttl_hours gets default TTL and cannot overwrite durable decision.
+        eph_update_plan = PlanLLM(
+            {
+                "operations": [
+                    {
+                        "action": "UPDATE",
+                        "durability": "ephemeral",
+                        "target_memory_id": decision.memory_id,
+                        "content": "Using SQLite temporarily while testing a local branch.",
+                        "confidence": 0.95,
+                    }
+                ]
+            }
+        )
+        res_eph = sdk.ingest_turn(
+            "Using SQLite for a quick local branch check.",
+            vault_id="work",
+            llm=eph_update_plan,
+        )
+        assert res_eph.downgraded_count == 1
+        assert res_eph.operations[0].reason == "GUARD_SHORT_TERM_NO_OVERWRITE_LONG_TERM"
+        assert sdk.db.get_memory(decision.memory_id).status == MemoryStatus.ACTIVE
+        eph_item = sdk.db.get_memory(res_eph.operations[0].memory_id)
+        assert eph_item is not None and eph_item.ttl_expires_at is not None
+
+        # 4. Backward compatibility: plans omitting durability default to "decision" and execute normally.
+        legacy_add_plan = PlanLLM(
+            {
+                "operations": [
+                    {
+                        "action": "ADD",
+                        "content": "Prefer strict TypeScript mode across all frontend repositories.",
+                        "confidence": 0.92,
+                    }
+                ]
+            }
+        )
+        res_legacy = sdk.ingest_turn(
+            "Prefer strict TypeScript mode across all frontend repositories.",
+            vault_id="work",
+            llm=legacy_add_plan,
+        )
+        assert res_legacy.executed_count == 1
+        assert res_legacy.operations[0].reason == "ADDED"
+
+
+
 
 
 
