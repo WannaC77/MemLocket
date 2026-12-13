@@ -547,7 +547,7 @@ class GovernanceService:
         Optional fields: ``id``, ``vault_id``, ``memory_type``, ``privacy_level``,
         ``context_scope``, ``is_pinned``, ``confidence``, ``ttl_hours``,
         ``entities`` (list[str]), ``aliases`` (list[str] | dict[str, list[str]]),
-        and ``replaces`` (previous rule ``id`` in the same batch or DB).
+        and ``replaces`` (previous rule ``id`` or ``list[str]`` of rule ``id``s in the same batch or DB).
         """
         if merge_strategy not in {"skip_existing", "overwrite"}:
             raise ValueError(f"Unsupported merge_strategy: {merge_strategy}")
@@ -666,10 +666,25 @@ class GovernanceService:
 
                 now = utc_now_iso()
                 write_reason = f"import:jsonl:{rule_id}" if rule_id else "import:jsonl"
-                replaces_id = str(rec.get("replaces") or "").strip()
-                target_old: MemoryItem | None = None
-                if replaces_id:
-                    target_old = batch_rule_to_memory.get(replaces_id) or existing_by_rule_id.get(replaces_id)
+                raw_replaces = rec.get("replaces")
+                if isinstance(raw_replaces, list):
+                    replaces_ids = [str(x or "").strip() for x in raw_replaces if str(x or "").strip()]
+                elif raw_replaces:
+                    replaces_ids = [str(raw_replaces).strip()]
+                else:
+                    replaces_ids = []
+                active_replace_targets: list[MemoryItem] = []
+                seen_replace_mids: set[str] = set()
+                for rid in replaces_ids:
+                    cand = batch_rule_to_memory.get(rid) or existing_by_rule_id.get(rid)
+                    if (
+                        cand is not None
+                        and cand.memory_id not in seen_replace_mids
+                        and cand.status == MemoryStatus.ACTIVE
+                        and cand.valid_to is None
+                    ):
+                        active_replace_targets.append(cand)
+                        seen_replace_mids.add(cand.memory_id)
 
                 if existing_match is not None and merge_strategy == "overwrite":
                     updated_item = existing_match.model_copy(
@@ -691,11 +706,7 @@ class GovernanceService:
                     if entity_ids:
                         self.db.attach_entities(updated_item.memory_id, entity_ids)
                     stored = self.db.get_memory(updated_item.memory_id) or updated_item
-                elif (
-                    target_old is not None
-                    and target_old.status == MemoryStatus.ACTIVE
-                    and target_old.valid_to is None
-                ):
+                elif active_replace_targets:
                     new_item = MemoryItem(
                         vault_id=vault_id,
                         memory_type=memory_type,
@@ -713,8 +724,14 @@ class GovernanceService:
                         updated_at=now,
                     )
                     stored = self.db.supersede_memory(
-                        target_old.memory_id, new_item, entity_ids=entity_ids
+                        active_replace_targets[0].memory_id, new_item, entity_ids=entity_ids
                     )
+                    for extra_old in active_replace_targets[1:]:
+                        self.db.set_memory_superseded_by(extra_old.memory_id, stored.memory_id)
+                        self.db._conn.execute(
+                            "UPDATE memories SET status = ?, valid_to = ?, updated_at = ? WHERE memory_id = ?",
+                            (MemoryStatus.DEPRECATED.value, now, now, extra_old.memory_id),
+                        )
                 else:
                     new_item = MemoryItem(
                         vault_id=vault_id,

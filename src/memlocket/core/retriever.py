@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import statistics
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from memlocket.core.db import MemoryDB
 from memlocket.core.models import (
@@ -45,6 +47,7 @@ FTS_TWO_HIT_MIN_TOP_BM25 = 20.0
 VEC_ONLY_MIN_SIM = 0.14
 VEC_MIN_RELATIVE_SIM = 0.35
 VEC_PRUNE_MIN_TOP_SIM = 0.25
+VEC_FLAT_MIN_EXCESS = 0.08
 VEC_CORROBORATE_MIN_RELATIVE_SIM = 0.85
 L1_MIN_RELATIVE_SCORE = 0.55
 OVERSIZED_TRUNCATE_MIN_BUDGET = 80
@@ -104,8 +107,14 @@ class HybridRetriever:
         persist_audit: bool = True,
         now_utc: datetime | None = None,
         max_l1_items: int | None = None,
+        l0_mode: Literal["always", "relevant"] = "always",
+        min_l1_score: float = 0.0,
     ) -> ContextPack:
         """Build a glass-box pack while keeping primary recall starvation-free."""
+        if l0_mode not in {"always", "relevant"}:
+            raise ValueError(f"Unsupported l0_mode: {l0_mode}")
+        if min_l1_score < 0.0:
+            raise ValueError("min_l1_score must be >= 0.0")
         t0 = time.perf_counter()
         now = now_utc or datetime.now(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -133,14 +142,97 @@ class HybridRetriever:
                 )
             )
 
-        # ---- Stage 0: L0 fixed injection (pinned + short-lived WAL staging) ----
+        # ---- Stage 1 signals (read-only) computed before L0 relevance gating ----
+        l0_vaults = list(dict.fromkeys([route.primary_vault, *ancestors, "shared"]))
+        recall_vaults = list(dict.fromkeys([*allowed_vaults, *l0_vaults])) if l0_mode == "relevant" else allowed_vaults
+        fts_hits = self.db.fts_search(
+            query,
+            limit=30,
+            vault_ids=recall_vaults,
+            active_only=True,
+            now_iso=now_iso,
+        )
+        top_fts_abs_bm25 = abs(fts_hits[0][1]) if fts_hits and fts_hits[0][1] < 0 else 0.0
+        if top_fts_abs_bm25 > 0.0:
+            effective_fts_hits = [(mid, score) for mid, score in fts_hits if float(score) < 0.0]
+        else:
+            effective_fts_hits = list(fts_hits)
+        fts_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(effective_fts_hits)}
+        fts_scores = {mid: float(score) for mid, score in effective_fts_hits}
+
+        matched_eids = self.db.find_matching_entity_ids(query, recall_vaults)
+        ent_hits = self.db.entity_search(
+            matched_eids,
+            limit=20,
+            vault_ids=recall_vaults,
+            active_only=True,
+            now_iso=now_iso,
+        )
+        ent_ranks = {mid: idx + 1 for idx, mid in enumerate(ent_hits)}
+
+        vec_ranks: dict[str, int] = {}
+        vec_scores: dict[str, float] = {}
+        top_vec_sim = 0.0
+        vec_baseline = 0.0
+        top_vec_excess = 0.0
+        use_anisotropy_gate = False
+        mode = "fts_only_degraded"
+        query_vector = None
+        if self.embedder is not None and self.vector_index is not None and len(self.vector_index) > 0:
+            try:
+                active_ids = self.db.get_active_memory_ids(recall_vaults, now_iso)
+                query_vector = self.embedder.embed([query])[0]
+                vec_hits = self.vector_index.search(query_vector, top_k=30, allowed_ids=active_ids)
+                vec_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(vec_hits)}
+                vec_scores = {mid: float(score) for mid, score in vec_hits}
+                top_vec_sim = float(vec_hits[0][1]) if vec_hits else 0.0
+                if len(vec_hits) >= 4:
+                    vec_baseline = max(0.0, float(statistics.median(score for _, score in vec_hits)))
+                    top_vec_excess = max(0.0, top_vec_sim - vec_baseline)
+                    use_anisotropy_gate = True
+                mode = "hybrid_rrf"
+            except Exception:
+                vec_ranks = {}
+                vec_scores = {}
+                top_vec_sim = 0.0
+                vec_baseline = 0.0
+                top_vec_excess = 0.0
+                use_anisotropy_gate = False
+                query_vector = None
+                mode = "fts_only_degraded"
+
+        def _vec_signal_passes(mid: str) -> bool:
+            sim = vec_scores.get(mid, 0.0)
+            if sim < VEC_ONLY_MIN_SIM:
+                return False
+            if top_vec_sim >= VEC_PRUNE_MIN_TOP_SIM and sim < VEC_MIN_RELATIVE_SIM * top_vec_sim:
+                return False
+            if use_anisotropy_gate:
+                if top_vec_excess < VEC_FLAT_MIN_EXCESS:
+                    return False
+                excess = max(0.0, sim - vec_baseline)
+                if excess < VEC_MIN_RELATIVE_SIM * top_vec_excess:
+                    return False
+            return True
+
+        # ---- Stage 0: L0 injection (pinned + short-lived WAL staging) ----
         l0_items: list[MemoryItem] = []
         l0_tokens = 0
-        l0_vaults = list(dict.fromkeys([route.primary_vault, *ancestors, "shared"]))
         for item in self.db.fetch_l0_pinned(l0_vaults, allow_sensitive_vault, now_iso=now_iso):
             if item.ttl_expires_at and parse_iso_utc(item.ttl_expires_at) <= now:
                 exclude(item, "EXPIRED_TTL")
                 continue
+            if l0_mode == "relevant":
+                mid = item.memory_id
+                is_relevant = (
+                    mid in ent_ranks
+                    or mid in fts_ranks
+                    or (mid in vec_ranks and _vec_signal_passes(mid))
+                )
+                if not is_relevant:
+                    exclude(item, "L0_NOT_RELEVANT")
+                    seen_ids.add(mid)
+                    continue
             tokens = estimate_tokens(item.content)
             if l0_tokens + tokens > l0_budget:
                 exclude(item, "BUDGET_EXCEEDED")
@@ -216,52 +308,6 @@ class HybridRetriever:
                 exclude(item, "BLOCKED_BY_VAULT")
             for reason, item in secondary_audit:
                 exclude(item, reason)
-        # ---- Stage 1: filtered main recall channels ----
-        fts_hits = self.db.fts_search(
-            query,
-            limit=30,
-            vault_ids=allowed_vaults,
-            active_only=True,
-            now_iso=now_iso,
-        )
-        top_fts_abs_bm25 = abs(fts_hits[0][1]) if fts_hits and fts_hits[0][1] < 0 else 0.0
-        if top_fts_abs_bm25 > 0.0:
-            effective_fts_hits = [(mid, score) for mid, score in fts_hits if float(score) < 0.0]
-        else:
-            effective_fts_hits = list(fts_hits)
-        fts_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(effective_fts_hits)}
-        fts_scores = {mid: float(score) for mid, score in effective_fts_hits}
-
-        matched_eids = self.db.find_matching_entity_ids(query, allowed_vaults)
-        ent_hits = self.db.entity_search(
-            matched_eids,
-            limit=20,
-            vault_ids=allowed_vaults,
-            active_only=True,
-            now_iso=now_iso,
-        )
-        ent_ranks = {mid: idx + 1 for idx, mid in enumerate(ent_hits)}
-
-        vec_ranks: dict[str, int] = {}
-        vec_scores: dict[str, float] = {}
-        top_vec_sim = 0.0
-        mode = "fts_only_degraded"
-        query_vector = None
-        if self.embedder is not None and self.vector_index is not None and len(self.vector_index) > 0:
-            try:
-                active_ids = self.db.get_active_memory_ids(allowed_vaults, now_iso)
-                query_vector = self.embedder.embed([query])[0]
-                vec_hits = self.vector_index.search(query_vector, top_k=30, allowed_ids=active_ids)
-                vec_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(vec_hits)}
-                vec_scores = {mid: float(score) for mid, score in vec_hits}
-                top_vec_sim = float(vec_hits[0][1]) if vec_hits else 0.0
-                mode = "hybrid_rrf"
-            except Exception:
-                vec_ranks = {}
-                vec_scores = {}
-                top_vec_sim = 0.0
-                query_vector = None
-                mode = "fts_only_degraded"
 
         main_candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *ent_ranks.keys(), *vec_ranks.keys()]))
         main_candidate_set = set(main_candidate_ids)
@@ -296,14 +342,11 @@ class HybridRetriever:
                 exclude(item, reject_reason or "BLOCKED")
                 continue
 
-            # Prune weak vector-only matches (random hash/semantic noise floor and
-            # steep relative tail drop when the query already has a strong match).
+            # Prune weak vector-only matches (noise floor, relative tail drop, and
+            # model-agnostic anisotropy excess-similarity separation).
             vec_sim = vec_scores.get(mid, 0.0)
             if mid in vec_ranks and mid not in fts_ranks and mid not in ent_ranks:
-                if vec_sim < VEC_ONLY_MIN_SIM or (
-                    top_vec_sim >= VEC_PRUNE_MIN_TOP_SIM
-                    and vec_sim < VEC_MIN_RELATIVE_SIM * top_vec_sim
-                ):
+                if not _vec_signal_passes(mid):
                     exclude(item, "LOW_RELEVANCE")
                     continue
 
@@ -311,13 +354,19 @@ class HybridRetriever:
             # and neither entity matching nor strong vector similarity corroborates it.
             # For 2-hit queries, require an extreme BM25 gap (<10% of >=20 top) so
             # genuine dual-fact queries are preserved while single-bigram noise drops.
-            strong_vec_corroboration = (
-                vec_sim >= VEC_ONLY_MIN_SIM
-                and (
-                    top_vec_sim < VEC_PRUNE_MIN_TOP_SIM
-                    or vec_sim >= VEC_CORROBORATE_MIN_RELATIVE_SIM * top_vec_sim
+            if use_anisotropy_gate and top_vec_excess >= VEC_FLAT_MIN_EXCESS:
+                strong_vec_corroboration = (
+                    vec_sim >= VEC_ONLY_MIN_SIM
+                    and max(0.0, vec_sim - vec_baseline) >= VEC_CORROBORATE_MIN_RELATIVE_SIM * top_vec_excess
                 )
-            )
+            else:
+                strong_vec_corroboration = (
+                    vec_sim >= VEC_ONLY_MIN_SIM
+                    and (
+                        top_vec_sim < VEC_PRUNE_MIN_TOP_SIM
+                        or vec_sim >= VEC_CORROBORATE_MIN_RELATIVE_SIM * top_vec_sim
+                    )
+                )
             if (
                 mid in fts_ranks
                 and mid not in ent_ranks
@@ -396,12 +445,18 @@ class HybridRetriever:
         accepted_token_sets: list[list[str]] = [self.tokenizer.tokenize(item.content) for item in l0_items]
 
         top_l1_score = 0.0
+        top_l1_ranks: dict[str, int] = {}
         for final_score, decay, freq_boost, ranks, item in scored:
             if max_l1_items is not None and len(l1_items) >= max_l1_items:
                 exclude(item, "BUDGET_EXCEEDED")
                 continue
+            if min_l1_score > 0.0 and final_score < min_l1_score:
+                exclude(item, "SCORE_FLOOR")
+                continue
+            top_has_entity_corroboration = "ent" in top_l1_ranks and len(top_l1_ranks) >= 2
+            min_items_before_tail_prune = 1 if top_has_entity_corroboration else 2
             if (
-                len(l1_items) >= 2
+                len(l1_items) >= min_items_before_tail_prune
                 and top_l1_score > 0.0
                 and len(ranks) == 1
                 and "ent" not in ranks
@@ -437,6 +492,7 @@ class HybridRetriever:
             l1_items.append(pack_item)
             if top_l1_score == 0.0:
                 top_l1_score = final_score
+                top_l1_ranks = dict(ranks)
             seen_ids.add(item.memory_id)
             accepted_token_sets.append(item_tokens)
             l1_tokens += tokens

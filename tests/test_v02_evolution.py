@@ -1718,6 +1718,86 @@ def test_v030_zero_bm25_ghost_rank_and_single_channel_tail_pruning(tmp_path: Pat
             assert excluded_map.get(nid) in (None, "LOW_RELEVANCE")
 
 
+def test_v024_anisotropy_vector_denoising_l0_relevant_score_floor_and_multi_replaces(tmp_path: Path) -> None:
+    """Verify v0.2.4 anisotropy excess-similarity pruning, l0_mode='relevant', min_l1_score, and multi-replaces import."""
+    import numpy as np
+
+    from memlocket.core.vector import Embedder, HashTestEmbedder
+
+    class AnisotropicEmbedder(Embedder):
+        """Simulates dense models (e.g. BGE) where unrelated pairs share ~0.45 cosine floor."""
+
+        def __init__(self, dim: int = 256) -> None:
+            self._base = HashTestEmbedder(dim=dim)
+            self.dim = dim
+            self.model_id = "test-anisotropic"
+            rng = np.random.default_rng(11)
+            common = rng.normal(size=dim).astype(np.float32)
+            self._common = common / np.linalg.norm(common)
+
+        def embed(self, texts: list[str]) -> np.ndarray:
+            raw = self._base.embed(texts)
+            mixed = 0.67 * self._common[None, :] + 0.74 * raw
+            norms = np.linalg.norm(mixed, axis=1, keepdims=True)
+            return (mixed / np.maximum(norms, 1e-8)).astype(np.float32)
+
+    # 1. Multi-replaces in import_jsonl deprecates every superseded rule atomically.
+    jsonl_lines = [
+        json.dumps({"id": "r-old-1", "vault_id": "work", "memory_type": "procedural", "is_pinned": True, "content": "旧推进规则：拍板后自主推进。"}, ensure_ascii=False),
+        json.dumps({"id": "r-old-2", "vault_id": "work", "memory_type": "procedural", "is_pinned": False, "content": "旧委托规则：确认方案再执行。"}, ensure_ascii=False),
+        json.dumps({
+            "id": "r-new",
+            "vault_id": "work",
+            "memory_type": "procedural",
+            "is_pinned": True,
+            "replaces": ["r-old-1", "r-old-2"],
+            "content": "新统一规则：方案拍板后自主推进到完成，关键验收交回委托方。",
+            "entities": ["自主推进"],
+            "aliases": ["拍板后推进"],
+        }, ensure_ascii=False),
+        json.dumps({"id": "r-pin-other", "vault_id": "work", "memory_type": "procedural", "is_pinned": True, "content": "视觉规范：深色底与细边框界面风格。", "entities": ["视觉规范"]}, ensure_ascii=False),
+        json.dumps({"id": "r-pdf", "vault_id": "work", "memory_type": "procedural", "content": "PDF 解析统一使用 PyMuPDF 库处理文档。", "entities": ["PyMuPDF"], "aliases": ["PDF解析"]}, ensure_ascii=False),
+        json.dumps({"id": "r-bg-1", "vault_id": "work", "memory_type": "semantic", "content": "季度财务报销需要提前整理发票与审批单。"}, ensure_ascii=False),
+        json.dumps({"id": "r-bg-2", "vault_id": "work", "memory_type": "semantic", "content": "会议室投影仪连接线放在前台抽屉里。"}, ensure_ascii=False),
+        json.dumps({"id": "r-bg-3", "vault_id": "work", "memory_type": "semantic", "content": "每周五下午整理实验台耗材库存清单。"}, ensure_ascii=False),
+        json.dumps({"id": "r-bg-4", "vault_id": "work", "memory_type": "semantic", "content": "园区班车晚班发车时间为晚上七点半。"}, ensure_ascii=False),
+    ]
+
+    with MemLocket(tmp_path / "v024.db", embedder=AnisotropicEmbedder(dim=256)) as sdk:
+        stats = sdk.import_jsonl("\n".join(jsonl_lines))
+        assert stats["memories"] == 9
+        by_reason = {m.write_reason: m for m in sdk.db.list_all_memories()}
+        new_mem = by_reason["import:jsonl:r-new"]
+        assert new_mem.status == MemoryStatus.ACTIVE
+        for old_key in ("import:jsonl:r-old-1", "import:jsonl:r-old-2"):
+            assert by_reason[old_key].status == MemoryStatus.DEPRECATED
+            assert by_reason[old_key].superseded_by == new_mem.memory_id
+
+        # 2. Anisotropic vector denoising prunes unrelated background docs despite ~0.45 cosine floor.
+        pack_pdf = sdk.pack("PDF 解析应该使用 PyMuPDF 吗？", vault_id="work", l0_mode="relevant")
+        l1_ids = {m.memory_id for m in pack_pdf.l1_items}
+        assert by_reason["import:jsonl:r-pdf"].memory_id in l1_ids
+        for bg_key in ("import:jsonl:r-bg-1", "import:jsonl:r-bg-2", "import:jsonl:r-bg-3", "import:jsonl:r-bg-4"):
+            assert by_reason[bg_key].memory_id not in l1_ids
+
+        # 3. l0_mode="relevant" excludes unrelated pinned rules with explicit L0_NOT_RELEVANT audit trace.
+        l0_ids = {m.memory_id for m in pack_pdf.l0_items}
+        assert by_reason["import:jsonl:r-pin-other"].memory_id not in l0_ids
+        assert any(
+            tr.memory_id == by_reason["import:jsonl:r-pin-other"].memory_id and tr.reason == "L0_NOT_RELEVANT"
+            for tr in pack_pdf.report.excluded
+        )
+
+        # Default l0_mode="always" preserves backward compatibility (injects all active pinned rules).
+        pack_always = sdk.pack("PDF 解析应该使用 PyMuPDF 吗？", vault_id="work")
+        assert by_reason["import:jsonl:r-pin-other"].memory_id in {m.memory_id for m in pack_always.l0_items}
+
+        # 4. Optional min_l1_score records SCORE_FLOOR exclusions transparently.
+        pack_floor = sdk.pack("PDF 解析应该使用 PyMuPDF 吗？", vault_id="work", min_l1_score=0.99)
+        assert pack_floor.l1_items == []
+        assert any(tr.reason == "SCORE_FLOOR" for tr in pack_floor.report.excluded)
+
+
 
 
 

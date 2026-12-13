@@ -421,6 +421,9 @@ class MemLocket:
         l0_budget: int = 350,
         total_budget: int = 1500,
         now_utc: datetime | None = None,
+        max_l1_items: int | None = None,
+        l0_mode: Literal["always", "relevant"] = "always",
+        min_l1_score: float = 0.0,
     ) -> ContextPack:
         route = self.router.route(
             query=query,
@@ -436,6 +439,9 @@ class MemLocket:
             l0_budget=l0_budget,
             total_budget=total_budget,
             now_utc=now_utc,
+            max_l1_items=max_l1_items,
+            l0_mode=l0_mode,
+            min_l1_score=min_l1_score,
         )
 
     def search(

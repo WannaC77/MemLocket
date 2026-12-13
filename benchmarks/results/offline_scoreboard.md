@@ -5,7 +5,7 @@
 - Dataset: 150 bilingual cases, SHA256 `c5e1d3a6658959b944fbb018d9beca9ef4541434c27c6f6a52c3a89cdff7cee6`
 - Seed: `42`; per-category limit: `None`
 - Runtime: Python `3.13.7` on `Windows-11-10.0.26100-SP0`
-- Generated: `2026-12-10T02:58:28.171749Z`
+- Generated: `2026-12-13T04:58:47.039317Z`
 - Gate: **PASS** (exit code `0`)
 
 ## Overall comparison
@@ -15,8 +15,8 @@
 | Baseline A · No Memory | 150 | 25 | 16.67% | 0.00 | 0.00 | 0.00 | 100.00% |
 | Baseline B · Flat RAG | 150 | 26 | 17.33% | 144.03 | 0.06 | 0.10 | 36.94% |
 | Baseline C · Full Context | 150 | 25 | 16.67% | 228.39 | 0.00 | 0.01 | 0.00% |
-| Baseline D-1 · MemLocket FTS5 | 150 | 150 | 100.00% | 46.88 | 1.01 | 1.58 | 79.47% |
-| Baseline D-2 · MemLocket Hybrid | 150 | 150 | 100.00% | 57.47 | 2.26 | 3.18 | 74.84% |
+| Baseline D-1 · MemLocket FTS5 | 150 | 150 | 100.00% | 46.65 | 0.87 | 1.47 | 79.58% |
+| Baseline D-2 · MemLocket Hybrid | 150 | 150 | 100.00% | 57.04 | 1.99 | 3.10 | 75.03% |
 
 ## Five-category detail
 
@@ -58,7 +58,7 @@
 | `e2e_token_saving` | 89.70 | >= 70.0 | **PASS** |
 | `e2e_pollution` | 0.00% | <= 0.04 | **PASS** |
 | `flat_rag_real_baseline` | 100.00% | > 0.0 | **PASS** |
-| `full_context_token_ratio` | 3.97 | > 3.0 | **PASS** |
+| `full_context_token_ratio` | 4.00 | > 3.0 | **PASS** |
 | `qa_judge_mode` | offline_context_proxy | == offline_context_proxy | **PASS** |
 | `no_fake_live_win_rate` | absent | absent forbidden offline metric | **PASS** |
 
